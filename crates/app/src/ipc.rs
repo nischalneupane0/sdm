@@ -45,6 +45,9 @@ pub enum Request {
         /// True when intercepted from an active browser download that can be resumed if SDM declines.
         #[serde(default)]
         intercept: bool,
+        /// True when the browser already verified non-HTML response headers (skip blocking HTTP preflight).
+        #[serde(default)]
+        verified: bool,
         /// True when an explicit browser click should open the Video Download Options dialog.
         #[serde(default)]
         open_dialog: bool,

@@ -116,7 +116,7 @@ fn handle(dir: &Path, msg: Message) -> Reply {
     match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
         Ok(r) => r,
         Err(ipc::SendError::Connect(_)) => {
-            let start_bg = matches!(msg.req, Request::Add { open_dialog: true, .. });
+            let start_bg = matches!(msg.req, Request::Add { .. });
             if let Err(e) = launch_app(start_bg) {
                 return Reply::err(format!("Couldn't start SDM: {e}"));
             }

@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, open_dialog: false }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false }, source)
 }
 
 #[test]
@@ -68,6 +68,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::new(),
             filename: Some("app.apk".into()),
             intercept: true,
+            verified: false,
             open_dialog: false,
         },
         Some(Source::Extension),
@@ -95,6 +96,7 @@ fn browser_extension_and_cli_requests() {
                 headers: BTreeMap::new(),
                 filename: Some("4 Shots.apk".into()),
                 intercept: true,
+                verified: false,
                 open_dialog: false,
             },
             Some(Source::Extension),
@@ -113,6 +115,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into()), ("Referer".into(), "https://example.com/".into())]),
             filename: Some("secret.bin".into()),
             intercept: true,
+            verified: false,
             open_dialog: false,
         },
         Some(Source::Extension),
@@ -125,7 +128,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, open_dialog: false },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -153,6 +156,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into())]),
             filename: Some("paused.bin".into()),
             intercept: false,
+            verified: false,
             open_dialog: false,
         },
         Some(Source::Extension),
@@ -190,6 +194,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::new(),
             filename: None,
             intercept: false,
+            verified: false,
             open_dialog: true,
         },
         Some(Source::Extension),
@@ -212,6 +217,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::new(),
             filename: None,
             intercept: false,
+            verified: false,
             open_dialog: true,
         },
         Some(Source::Extension),
@@ -221,6 +227,35 @@ fn browser_extension_and_cli_requests() {
 
     _app.close_standalone_video_dialog();
     assert!(!_app.is_standalone_video_dialog_open());
+
+    // An intercepted browser download with verified headers (`verified: true`)
+    // skips blocking HTTP preflight and appears in SDM immediately even when
+    // the remote server takes >1s to accept/respond.
+    let stall_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_l.local_addr().unwrap();
+    let _stall_srv = std::thread::spawn(move || {
+        if let Ok((_s, _)) = stall_l.accept() {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    let t_verified = std::time::Instant::now();
+    let fast_verified = request(
+        &data,
+        Message::new(
+            Request::Add {
+                url: format!("http://{stall_addr}/movie.mkv"),
+                headers: BTreeMap::new(),
+                filename: Some("movie.mkv".into()),
+                intercept: true,
+                verified: true,
+                open_dialog: false,
+            },
+            Some(Source::Extension),
+        ),
+    );
+    assert!(fast_verified.ok, "verified browser download must be accepted immediately");
+    assert!(t_verified.elapsed() < Duration::from_millis(500), "verified intercept must not block on preflight: {:?}", t_verified.elapsed());
+    assert_eq!(ui.get_downloads().row_data(0).unwrap().name, "movie.mkv");
 
     // "show" (second launch of the app) is accepted
     assert!(request(&data, Message::new(Request::Show, Some(Source::Cli))).ok);

@@ -364,6 +364,7 @@
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
     if (extra && extra.intercept) payload.intercept = true;
+    if (extra && extra.verified) payload.verified = true;
     if (extra && extra.openDialog) payload.open_dialog = true;
     return payload;
   }
@@ -459,8 +460,12 @@
       }
     }
 
+    // Chrome's onDeterminingFilename already received non-HTML response headers (MIME / size);
+    // forwarding `verified` lets SDM accept and display the download immediately without a
+    // redundant blocking HTTP probe (which can stall 2-3s or break single-use links).
+    const verified = Boolean((item.mime && !/^(?:text\/html|application\/xhtml\+xml)/i.test(String(item.mime).trim())) || item.fileSize > 0);
     const payload = await buildPayload(url, {
-      referrer: item.referrer, filename: item.filename, intercept: true,
+      referrer: item.referrer, filename: item.filename, intercept: true, verified,
     });
     let reply;
     try {

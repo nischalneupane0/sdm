@@ -760,7 +760,7 @@ fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, 
 /// UI thread before accepting, then commit on the UI thread with the already-open stream.
 fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine::Client) -> ipc::Reply {
     let pre_probed = if msg.source == Some(ipc::Source::Extension)
-        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, open_dialog: false } = msg.req
+        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false } = msg.req
     {
         let u = url.clone();
         match invoke_ui(move |c| c.needs_intercept_probe(&u), Duration::from_secs(4)) {
@@ -2010,16 +2010,37 @@ impl Ctl {
                 self.quit();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename, intercept: _, open_dialog } => {
+            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog } => {
                 let trimmed = url.trim();
                 let is_video = ytdlp::is_video_url(trimmed);
                 if from_extension && open_dialog && is_video {
                     self.open_video_dialog_target(trimmed, headers.into_iter().collect(), true, false);
                     return ipc::Reply::ok();
                 }
-                // A download started in the browser should show SDM on a downloads
-                // tab (All Downloads or Active), even if it was open in Preferences.
-                if from_extension {
+                // Chrome restores interrupted downloads when it starts after a
+                // crash and offers them to the extension again. If SDM already
+                // finished this URL and the file is still there, keep the
+                // existing copy instead of downloading it a second time.
+                let want_key = is_video.then(|| ytdlp::dedupe_key(trimmed));
+                let mut reply = ipc::Reply::ok();
+                let mut should_raise = from_extension;
+                if from_extension
+                    && let Some(i) = self.finished_match(trimmed, want_key.as_deref(), None)
+                {
+                    let name = self.items[i].name.clone();
+                    self.toast(&format!("Already downloaded {name}"));
+                } else {
+                    match self.add_with_options(&url, None, None, None, headers.into_iter().collect(), filename, probed) {
+                        Added::Invalid => {
+                            should_raise = false;
+                            reply = ipc::Reply::err("Not a web link");
+                        }
+                        Added::Existing | Added::New => {}
+                    }
+                }
+                // Raise after inserting row 0 so the window paints with the new
+                // download already visible rather than flashing empty first.
+                if should_raise {
                     if let Some(ui) = self.ui.upgrade()
                         && !matches!(ui.get_page(), 0 | 1)
                     {
@@ -2028,22 +2049,7 @@ impl Ctl {
                     }
                     self.raise();
                 }
-                // Chrome restores interrupted downloads when it starts after a
-                // crash and offers them to the extension again. If SDM already
-                // finished this URL and the file is still there, keep the
-                // existing copy instead of downloading it a second time.
-                let want_key = is_video.then(|| ytdlp::dedupe_key(trimmed));
-                if from_extension
-                    && let Some(i) = self.finished_match(trimmed, want_key.as_deref(), None)
-                {
-                    let name = self.items[i].name.clone();
-                    self.toast(&format!("Already downloaded {name}"));
-                    return ipc::Reply::ok();
-                }
-                match self.add_with_options(&url, None, None, None, headers.into_iter().collect(), filename, probed) {
-                    Added::Invalid => ipc::Reply::err("Not a web link"),
-                    Added::Existing | Added::New => ipc::Reply::ok(),
-                }
+                reply
             }
         }
     }

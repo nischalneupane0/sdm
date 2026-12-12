@@ -65,6 +65,7 @@ test('hands an http download to SDM, cancels, and erases the browser entry', asy
   assert.equal(m.msg.headers['User-Agent'], 'TestAgent/1.0');
   assert.equal(m.msg.filename, 'file.zip');
   assert.equal(m.msg.intercept, true);
+  assert.equal(m.msg.verified, true);
   assert.deepEqual(calls.pause, [7]);
   assert.deepEqual(calls.resume, []);
   assert.deepEqual(calls.cancel, [7]);
@@ -301,6 +302,7 @@ test('isDirectDownloadLink and captureClick intercept direct downloads and skip 
   assert.equal(ok, true);
   assert.equal(calls.native[0].msg.type, 'add');
   assert.equal(calls.native[0].msg.intercept, true);
+  assert.equal(calls.native[0].msg.verified, undefined);
   assert.equal(calls.native[0].msg.filename, 'custom.zip');
   assert.equal(calls.native[0].msg.headers.Cookie, 'c=1');
   assert.equal(store.lastStatus.ok, true);
