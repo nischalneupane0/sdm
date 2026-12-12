@@ -11,7 +11,9 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   // Warm settings + extractor cache on wake so tab checks are O(1); only refresh over native host if stale.
   V.getSettings().catch(() => {});
-  V.loadExtractors().then(() => (V.isExtractorsStale() ? V.syncExtractors() : false)).catch(() => {});
+  const extractorsReady = V.loadExtractors()
+    .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
+    .catch(() => false);
 
   const actionApi = api.action || api.browserAction;
   const tabUrls = new Map();
@@ -177,11 +179,12 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         const tabId = sender && sender.tab && sender.tab.id;
         const url = msg.url || (sender && sender.tab && sender.tab.url) || '';
         applyTabAction(tabId, url);
-        if (V.isExtractorsStale()) {
-          V.syncExtractors().then((changed) => {
+        extractorsReady
+          .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
+          .then((changed) => {
             if (changed) applyTabAction(tabId, url);
-          }).catch(() => {});
-        }
+          })
+          .catch(() => {});
         sendResponse({ ok: true });
         return;
       }

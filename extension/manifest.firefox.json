@@ -2,7 +2,8 @@
   "manifest_version": 2,
   "name": "SDM Download Capture",
   "version": "1.0.0",
-  "description": "Send your browser's downloads to Smart Download Manager (SDM).",
+  "description": "Capture browser downloads and online videos directly in Smart Download Manager (SDM).",
+  "homepage_url": "https://github.com/rohityadav-sas/sdm",
   "browser_specific_settings": {
     "gecko": {
       "id": "sdm@local.sdm",

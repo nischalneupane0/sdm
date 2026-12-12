@@ -18,7 +18,14 @@
       box.textContent = 'Connected to SDM' + (r.version ? ' ' + r.version : '') + '.';
     } else {
       box.className = 'status bad';
-      box.textContent = 'Can’t reach SDM: ' + r.error + ' — open SDM → Browser Extension → Set Up.';
+      box.textContent = 'Can’t reach SDM: ' + r.error + ' — open SDM → Browser Extension → Set Up, or install ';
+      const link = document.createElement('a');
+      link.href = 'https://github.com/rohityadav-sas/sdm#readme';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = 'SDM Desktop';
+      box.appendChild(link);
+      box.appendChild(document.createTextNode('.'));
     }
   }
   $('test').addEventListener('click', check);

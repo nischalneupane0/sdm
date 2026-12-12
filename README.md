@@ -104,9 +104,12 @@ SDM updates itself in place without losing your download history or settings:
    - Navigate to `chrome://extensions`
    - Enable **Developer mode** (top-right toggle)
    - Click **Load unpacked** and select the `chromium` folder inside your SDM data directory.
+   - To build store-ready zip archives (`dist/sdm-chromium.zip` and `dist/sdm-firefox.zip`), run `./scripts/pack-extension.sh`.
 3. **Firefox**:
    - Navigate to `about:debugging` → **This Firefox**
    - Click **Load Temporary Add-on** and select `firefox/manifest.json`.
+
+See [PRIVACY.md](PRIVACY.md) for the extension privacy policy.
 
 ---
 

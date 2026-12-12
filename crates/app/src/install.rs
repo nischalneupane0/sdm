@@ -66,7 +66,15 @@ fn manifest_file(b: &Browser) -> PathBuf {
 pub fn manifest_json(kind: Kind, exe: &Path) -> serde_json::Value {
     let mut m = json!({ "name": HOST_NAME, "description": "SDM download manager", "path": exe, "type": "stdio" });
     match kind {
-        Kind::Chromium => m["allowed_origins"] = json!([format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")]),
+        Kind::Chromium => {
+            let origins: Vec<String> = CHROMIUM_EXTENSION_ID
+                .split([',', '\n', '\r', ' ', '\t'])
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("chrome-extension://{id}/"))
+                .collect();
+            m["allowed_origins"] = json!(origins);
+        }
         Kind::Firefox => m["allowed_extensions"] = json!([FIREFOX_EXTENSION_ID]),
     }
     m
