@@ -52,6 +52,7 @@ for d in \
   %{buildroot}%{_datadir}/microsoft-edge/extensions \
   %{buildroot}%{_datadir}/opera/extensions \
   %{buildroot}/opt/brave.com/brave/extensions \
+  %{buildroot}/opt/brave.com/brave-origin/extensions \
   %{buildroot}/opt/vivaldi/extensions
 do
   install -d "$d"
@@ -77,6 +78,7 @@ fi
 %{_datadir}/microsoft-edge/extensions/%{ext_id}.json
 %{_datadir}/opera/extensions/%{ext_id}.json
 /opt/brave.com/brave/extensions/%{ext_id}.json
+/opt/brave.com/brave-origin/extensions/%{ext_id}.json
 /opt/vivaldi/extensions/%{ext_id}.json
 
 %changelog

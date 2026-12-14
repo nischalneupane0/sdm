@@ -110,63 +110,78 @@ if ! out=$("$dir/sdm" --install 2>&1); then
   die "desktop integration failed"
 fi
 
+append_name() {
+  case ", $1, " in
+    *", $2, "*) printf '%s' "$1" ;;
+    *) printf '%s' "${1:+$1, }$2" ;;
+  esac
+}
+
 provision_browser_extensions() {
   ext_targets=$("$dir/sdm" --external-extension-targets 2>/dev/null || true)
   [ -n "$ext_targets" ] || return 0
 
   tab=$(printf '\t')
-  bnames=""
+  sudo_bnames=""
+  webstore_bnames=""
   set -- "$tmp/ext.json"
   printf '{\n  "external_update_url": "https://clients2.google.com/service/update2/crx"\n}\n' > "$1"
 
   while IFS="$tab" read -r bname target; do
     [ -n "$target" ] || continue
-    set -- "$@" "$target"
-    case ", $bnames, " in
-      *", $bname, "*) ;;
-      *) bnames="${bnames:+$bnames, }$bname" ;;
-    esac
+    if [ "$target" = "webstore" ]; then
+      webstore_bnames=$(append_name "$webstore_bnames" "$bname")
+    else
+      set -- "$@" "$target"
+      sudo_bnames=$(append_name "$sudo_bnames" "$bname")
+    fi
   done <<EOF
 $ext_targets
 EOF
 
-  [ "$#" -gt 1 ] || return 0
-  step "Setting up browser extension ($bnames)"
+  failed_bnames=""
+  if [ "$#" -gt 1 ]; then
+    step "Setting up browser extension ($sudo_bnames)"
 
-  tried=0
-  if [ "$(id -u)" -eq 0 ]; then
-    tried=1
-    src=$1; shift
-    for p in "$@"; do
-      mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || break
-    done
-  elif have sudo; then
-    if sudo -n true 2>/dev/null; then
-      tried=1
-      sudo sh -c 'exec </dev/null; src="$1"; shift; for p in "$@"; do mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || exit 1; done' _ "$@" </dev/null || true
-    elif [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-      printf '  Allow sudo to register the extension with %s? [Y/n] ' "$bnames" >/dev/tty
-      IFS= read -r ans </dev/tty || ans=n
-      case "$ans" in
-        ""|y|Y|yes|YES)
-          tried=1
-          sudo sh -c 'exec </dev/null; src="$1"; shift; for p in "$@"; do mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || exit 1; done' _ "$@" </dev/tty || true
-          ;;
-      esac
+    if [ "$(id -u)" -eq 0 ]; then
+      src=$1; shift
+      for p in "$@"; do
+        mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || break
+      done
+    elif have sudo; then
+      if sudo -n true 2>/dev/null; then
+        sudo sh -c 'exec </dev/null; src="$1"; shift; for p in "$@"; do mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || exit 1; done' _ "$@" </dev/null || true
+      elif [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+        printf '  Allow sudo to register the extension with %s? [Y/n] ' "$sudo_bnames" >/dev/tty
+        IFS= read -r ans </dev/tty || ans=n
+        case "$ans" in
+          ""|y|Y|yes|YES)
+            sudo sh -c 'exec </dev/null; src="$1"; shift; for p in "$@"; do mkdir -p "$(dirname "$p")" && install -m 644 "$src" "$p" || exit 1; done' _ "$@" </dev/tty || true
+            ;;
+        esac
+      fi
+    fi
+
+    remaining=$("$dir/sdm" --external-extension-targets 2>/dev/null || true)
+    while IFS="$tab" read -r bname target; do
+      [ -n "$target" ] && [ "$target" != "webstore" ] || continue
+      failed_bnames=$(append_name "$failed_bnames" "$bname")
+    done <<EOF
+$remaining
+EOF
+    if [ -z "$failed_bnames" ]; then
+      printf '  %s%s%s Extension registered for %s (restart your browser to enable)\n' "$green" "$sym_ok" "$reset" "$sudo_bnames"
     fi
   fi
 
-  remaining=$("$dir/sdm" --external-extension-targets 2>/dev/null || true)
-  if [ -z "$remaining" ]; then
-    printf '  %s%s%s Browser extension registered (restart your browser to enable)\n' "$green" "$sym_ok" "$reset"
-    return 0
-  fi
+  [ -n "$failed_bnames" ] || [ -n "$webstore_bnames" ] || return 0
 
   ext_url="https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh"
-  if [ "$tried" = 1 ]; then
-    warn "could not register extension system-wide; install from the Chrome Web Store:"
-  else
-    warn "install the browser extension from the Chrome Web Store:"
+  if [ -n "$failed_bnames" ]; then
+    warn "could not register extension system-wide ($failed_bnames); install from the Chrome Web Store:"
+  fi
+  if [ -n "$webstore_bnames" ]; then
+    warn "reinstall from the Chrome Web Store for $webstore_bnames (previously removed in browser):"
   fi
   kv "Web Store" "$ext_url"
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -z "${SDM_NO_OPEN:-}" ] && have xdg-open; then
