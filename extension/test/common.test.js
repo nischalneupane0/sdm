@@ -44,7 +44,6 @@ function makeChrome(opts = {}) {
 function load(opts) {
   const env = makeChrome(opts);
   global.chrome = env.chrome;
-  delete global.browser;
   Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'TestAgent/1.0' }, configurable: true, writable: true });
   delete require.cache[require.resolve('../common.js')];
   const V = require('../common.js');
@@ -152,22 +151,6 @@ test('ping reports the version, or the reason it failed', async () => {
   const r = await env.V.ping();
   assert.equal(r.ok, false);
   assert.match(r.error, /host not found/);
-});
-
-test('Firefox-style promise API works too', async () => {
-  const sent = [];
-  global.browser = {
-    runtime: { id: 'ff', sendNativeMessage: async (h, m) => { sent.push(m); return { ok: true, version: 'x' }; } },
-    storage: { local: { get: async (d) => d, set: async () => {} } },
-    cookies: { getAll: async () => [{ name: 'a', value: 'b' }] },
-    downloads: { pause: async () => {}, resume: async () => {}, cancel: async () => {}, search: async () => [], erase: async () => [] },
-  };
-  delete global.chrome;
-  delete require.cache[require.resolve('../common.js')];
-  const V = require('../common.js');
-  assert.equal(await V.captureDownload({ id: 9, url: 'https://example.com/z.zip' }, { eraseDelayMs: 0 }), true);
-  assert.equal(sent[0].headers.Cookie, 'a=b');
-  delete global.browser;
 });
 
 test('captureDownload prefers finalUrl, defers suggest until cancel/decline, and erases immediately', async () => {

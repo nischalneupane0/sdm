@@ -6,7 +6,7 @@ Rust workspace with three crates, plus a browser extension that is compiled into
 crates/engine    the download engine (no UI, no globals); example `get` runs it from a terminal
 crates/app       Slint UI + glue, IPC, native-messaging host mode, installer, self-updater (lib "sdm_app", bin "sdm")
 crates/testkit   shared test support (dev-dependency of engine and app)
-extension/       Chromium (MV3) and Firefox (MV2) WebExtension; embedded into the binary with include_bytes!
+extension/       Chromium (MV3) WebExtension; embedded into the binary with include_bytes!
 packaging/       .desktop, icons, install.sh, RPM spec
 scripts/         install.sh, install.ps1, pack-extension.sh
 .github/workflows/ci.yml  tests on Linux/Windows; on tags a release (raw binaries + SHA256SUMS) and an RPM
@@ -36,7 +36,7 @@ Flow:
 Cancelling the token = pause (state is saved, `Outcome::Paused`). Any error leaves the partial data so a retry resumes. `engine::discard(dest)` deletes a partial.
 
 ## app (`crates/app`)
-- `main.rs` decides the mode: started by a browser as native-messaging host (an argument starts with `chrome-extension://` or is the Firefox extension ID) -> `host::run()`, no UI; `--install`, `--uninstall`, `-U/--update`, `-V`, `-h`; otherwise the GUI, optionally with an http(s) URL that is handed to an already-running instance (`forward`). On Linux it prefers the X11 backend (XWayland) when a display exists, because Wayland does not let an app raise its own window; `SDM_NATIVE_WAYLAND=1` keeps native Wayland.
+- `main.rs` decides the mode: started by a browser as native-messaging host (an argument starts with `chrome-extension://`) -> `host::run()`, no UI; `--install`, `--uninstall`, `-U/--update`, `-V`, `-h`; otherwise the GUI, optionally with an http(s) URL that is handed to an already-running instance (`forward`). On Linux it prefers the X11 backend (XWayland) when a display exists, because Wayland does not let an app raise its own window; `SDM_NATIVE_WAYLAND=1` keeps native Wayland.
 - `ui/*.slint`: all visuals, libadwaita-like (flat colours, boxed lists, sidebar). `theme.slint` holds the palette and follows the system light/dark setting, `components.slint` the widgets and the `Icons` global, `row.slint` a download row, `pages.slint` Preferences and Browser Extension, `overlays.slint` the New Download dialog and toast, `app.slint` the window, `types.slint` the shared enums/structs (`Status`, `FileKind`, `UpdateState`, `ExtState`, `DownloadItem`, ...). Icons are SVGs in `ui/icons`, recoloured at runtime. `build.rs` compiles the UI (fluent style) and bakes the fixed Chromium extension ID from `extension/EXTENSION_ID` into the binary.
 - `app.rs` is the controller and the only glue. It owns the download list on the UI thread (`Item`, `State::{Queued, Running(Job), Paused, Done, Failed}`; a `Job` is stats + cancel token + task handle). Downloads run as tasks on a 2-worker tokio runtime and publish progress into `engine::Stats`; a UI timer, running only while something downloads, turns that into list rows (so idle CPU is zero). A finished task posts its result back with `slint::invoke_from_event_loop` (`Ctl::on_end`). Up to `max_active` (1-8, default 4) downloads run at once, the rest are `Queued`. Closing the window keeps downloading when "background mode" is on. The sidebar filters are a `slint::FilterModel` over one list (`App::install`). Clipboard goes through the window's own clipboard path in `app.slint`, which works on Wayland and X11.
 - `ipc.rs`: local control channel (see below). `host.rs`: native-messaging host mode. `install.rs`: desktop integration. `update.rs`: self-update from GitHub Releases (one raw binary per platform plus `SHA256SUMS`, verified before the running executable is replaced). `store.rs`: settings and history as JSON. `sys.rs`: open files/folders, notifications. `format.rs`: text shown in the UI.
@@ -44,7 +44,7 @@ Cancelling the token = pause (state is saved, `Outcome::Paused`). Any error leav
 State lives in the data dir, `~/.config/sdm` (`SDM_DATA_DIR` overrides it): `settings.json`, `downloads.json` (may hold cookies, so it is written with restricted permissions), `sdm.sock` (Unix; a named pipe on Windows), `sdm.lock`, `host.log`, `extension/` (unpacked extension), `.last_update_check`.
 
 ## browser integration
-Extension (`extension/common.js`, `background.js`) -> `sendNativeMessage("com.sdm.host")` -> the browser starts `sdm chrome-extension://<id>/` (Chromium) or `sdm <manifest> <id>` (Firefox) -> `host.rs` (stdin/stdout, 4-byte native-endian length + JSON, 1 MiB max) -> local socket `sdm.sock` -> the running app. The host starts the app if it is not running (`SDM_APP_PATH` overrides which executable).
+Extension (`extension/common.js`, `background.js`) -> `connectNative("com.sdm.host")` -> the browser starts `sdm chrome-extension://<id>/` -> `host.rs` (stdin/stdout, 4-byte native-endian length + JSON, 1 MiB max) -> local socket `sdm.sock` -> the running app. The host starts the app if it is not running (`SDM_APP_PATH` overrides which executable).
 
 - `ipc.rs` protocol: one JSON line request, one JSON line reply. Requests are `ping`, `show` (raise the window) and `add { url, headers, filename }`, tagged with a `source` (`extension` or `cli`). The socket is reachable only by the user, and `sdm.lock` makes sure a single app instance listens. Requests arrive on another thread and are executed on the UI thread (`dispatch_to_ui`).
 - The browser's own download is cancelled only after SDM accepted it (`captureDownload`), and the cancelled entry is then erased from the browser's list.
@@ -55,4 +55,4 @@ Extension (`extension/common.js`, `background.js`) -> `sendNativeMessage("com.sd
 - Integration tests live in each crate's `tests/` directory; `crates/testkit` holds the shared test support.
 - Engine from a terminal (benchmarking, debugging): `cargo run --release -p engine --example get -- [-d DIR] [-c N] [--limit MB/s] [-H 'Name: value'] [--discard] URL`.
 - Screenshots without a display (software renderer): `cargo run -p sdm-app --example shot -- /tmp/shots`.
-- Pack the extension for the stores: `scripts/pack-extension.sh` (writes `dist/sdm-chromium.zip` and `dist/sdm-firefox.zip`).
+- Pack the extension for the Chrome Web Store: `scripts/pack-extension.sh` (writes `dist/sdm-chromium.zip`).

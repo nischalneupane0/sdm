@@ -2063,7 +2063,7 @@ impl Ctl {
         }
     }
 
-    /// Register SDM with the installed browsers and unpack the extension.
+    /// Register SDM's native-messaging host with installed Chromium browsers.
     fn setup_extension(&mut self) {
         let Ok(exe) = update::exe() else { return };
         let names = match install::install_native_host(exe) {
@@ -2071,21 +2071,13 @@ impl Ctl {
             Ok(n) => n,
             Err(e) => return self.toast(&format!("Setup failed: {e}")),
         };
-        let dir = self.cfg.data_dir.join("extension");
-        if let Err(e) = install::extract_extension(&dir) {
-            return self.toast(&format!("Couldn't write the extension files: {e}"));
-        }
+        let _ = install::extract_extension(&self.cfg.data_dir.join("extension"));
         if let Some(ui) = self.ui.upgrade()
             && ui.get_ext_state() == ExtState::NotSetUp
         {
             ui.set_ext_state(ExtState::Ready);
         }
-        if names.iter().any(|n| n == "Firefox") {
-            sys::open(&dir);
-            self.toast(&format!("Linked with {}. Install from Chrome Web Store or load firefox/", names.join(", ")));
-        } else {
-            self.toast(&format!("Linked with {}. Install SDM Download Capture from Chrome Web Store", names.join(", ")));
-        }
+        self.toast(&format!("Linked with {}", names.join(", ")));
     }
 
     // ---- window lifecycle ----------------------------------------------------------

@@ -1,5 +1,4 @@
-// Shared by the background script and the popup. Works with both the Chrome
-// (callback) and Firefox (promise) flavours of the WebExtension APIs.
+// Shared by the background script and the popup (Chromium MV3).
 (function (root) {
   'use strict';
 
@@ -7,8 +6,7 @@
   const DEFAULTS = { enabled: true, minSizeMB: 0 };
   const ERASE_BACKOFF_MS = [150, 300, 600];
   let idleDisconnectMs = 30000;
-  const api = () => (typeof browser !== 'undefined' ? browser : chrome);
-  const isPromiseApi = () => typeof browser !== 'undefined';
+  const api = () => chrome;
   let settingsCache = null;
   let nativePort = null;
   let idleTimer = null;
@@ -37,7 +35,6 @@
 
   // Invoke target[method](...args) and always return a Promise.
   function invoke(target, method, ...args) {
-    if (isPromiseApi()) return Promise.resolve(target[method](...args));
     return new Promise((resolve, reject) => {
       target[method](...args, (result) => {
         const err = consumeLastError();

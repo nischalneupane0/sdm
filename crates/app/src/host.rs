@@ -1,5 +1,5 @@
 //! Native-messaging host mode: what browsers start for the SDM extension
-//! (`sdm chrome-extension://<id>/` from Chromium, `sdm <manifest> <id>` from Firefox).
+//! (`sdm chrome-extension://<id>/` from Chromium browsers).
 //! Protocol (stdin/stdout): 4-byte native-endian length + JSON, both directions.
 //! Requests are forwarded to the running app, which is started if necessary.
 
@@ -13,7 +13,7 @@ const MAX_MESSAGE: usize = 1 << 20;
 
 /// Did a browser start us as its native-messaging host?
 pub fn is_host_invocation(args: &[String]) -> bool {
-    args.iter().any(|a| a.starts_with("chrome-extension://") || a == crate::install::FIREFOX_EXTENSION_ID)
+    args.iter().any(|a| a.starts_with("chrome-extension://"))
 }
 
 fn read_message(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {

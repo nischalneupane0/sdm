@@ -1,12 +1,11 @@
-// Chromium (MV3 service worker) loads common.js through importScripts;
-// Firefox lists common.js before this file in its manifest.
+// Chromium (MV3 service worker) loads common.js through importScripts.
 if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   importScripts('common.js');
 }
 
 (function () {
   'use strict';
-  const api = typeof browser !== 'undefined' ? browser : chrome;
+  const api = chrome;
   const V = SdmCommon;
 
   // Warm settings + extractor cache on wake so tab checks are O(1); only refresh over native host if stale.
@@ -15,7 +14,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
     .catch(() => false);
 
-  const actionApi = api.action || api.browserAction;
+  const actionApi = api.action;
   const tabUrls = new Map();
 
   function applyTabAction(tabId, url) {
@@ -296,12 +295,6 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         },
       });
       return true;
-    });
-  } else {
-    api.downloads.onCreated.addListener((item) => {
-      if (!item || item.incognito || !canCapture(item) || V.isBrowserHandledDownload(item)
-          || isBypassed(item.url) || isBypassed(item.finalUrl)) return;
-      V.captureDownload(item).catch(() => {});
     });
   }
 

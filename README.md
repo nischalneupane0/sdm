@@ -37,7 +37,7 @@
     </td>
     <td width="50%">
       <h3>🧩 Native Browser Integration</h3>
-      <p>Intercepts downloads from Chrome, Edge, Brave, and Firefox via native messaging, forwarding cookies, referers, and filenames.</p>
+      <p>Intercepts downloads from Chrome, Chromium, Brave, Edge, Vivaldi, and Opera via native messaging, forwarding cookies, referers, and filenames.</p>
     </td>
   </tr>
   <tr>
@@ -99,12 +99,9 @@ SDM updates itself in place without losing your download history or settings:
 
 ## 🧩 Browser Extension Setup
 
-1. **Chrome / Edge / Brave / Chromium**:
-   - Install [**SDM Download Capture**](https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh) from the Chrome Web Store.
-   - Launch **SDM**, open **Browser Extension** in the sidebar, and click **Set Up** (or run `sdm --install`) to link the native messaging host with your installed browsers. On Windows, `sdm --install` / **Set Up** also registers the Store extension automatically across Chrome, Edge, and Brave (`HKCU`, enabled on next browser restart after clicking **Enable**).
-   - *(Optional unpacked/store build)* Select `chromium/` from SDM's extension folder via **Load unpacked**, or build store zips (`dist/sdm-chromium.zip` / `dist/sdm-firefox.zip`) with `./scripts/pack-extension.sh`.
-2. **Firefox**:
-   - Run **Set Up** / `sdm --install`, navigate to `about:debugging` → **This Firefox**, click **Load Temporary Add-on**, and select `firefox/manifest.json`.
+1. Install [**SDM Download Capture**](https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh) from the Chrome Web Store (works on Chrome, Edge, Brave, Chromium, Vivaldi, and Opera).
+2. Quick install (`sdm --install`) automatically registers SDM's native messaging host with your installed browsers. If you install a new browser later, open **SDM → Browser Extension** and click **Link Browsers** (or **Re-link Browsers**).
+3. *(Developer / unpacked build)* Select `chromium/` from SDM's extension folder via `chrome://extensions` → **Load unpacked**, or build `dist/sdm-chromium.zip` with `./scripts/pack-extension.sh`.
 
 See [PRIVACY.md](PRIVACY.md) for the extension privacy policy.
 
@@ -153,7 +150,7 @@ sdm/
 ├── crates/engine    # HTTP/1.1 multi-range engine, dynamic splitting & rate limiter
 ├── crates/app       # `sdm` binary: Slint UI, IPC, native-messaging host, installer, updater
 ├── crates/testkit   # Shared test support
-└── extension/       # Manifest V3 (Chromium) & Manifest V2 (Firefox) WebExtension
+└── extension/       # Manifest V3 Chromium WebExtension
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for a deep dive into the segment-stealing algorithm, IPC protocol, and headless testing harness.

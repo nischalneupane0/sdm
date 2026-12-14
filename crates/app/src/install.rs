@@ -12,18 +12,10 @@ pub const CHROMIUM_EXTENSION_ID: &str = env!("SDM_EXTENSION_ID");
 pub const CHROME_WEB_STORE_ID: &str = "lfadnbjagnoinfeampaijibgbapeddbh";
 pub const CHROME_WEB_STORE_URL: &str = "https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh";
 const CWS_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
-pub const FIREFOX_EXTENSION_ID: &str = "sdm@local.sdm";
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
-    Chromium,
-    Firefox,
-}
 
 #[derive(Clone, Debug)]
 pub struct Browser {
     pub name: &'static str,
-    pub kind: Kind,
     /// The browser's profile root: if it exists, the browser has been used here.
     pub detect: PathBuf,
     /// Where its native-messaging manifests live.
@@ -36,7 +28,7 @@ pub fn browsers() -> Vec<Browser> {
     let cfg = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
     let chromium = |name, sub: &str| {
         let detect = cfg.join(sub);
-        Browser { name, kind: Kind::Chromium, manifests: detect.join("NativeMessagingHosts"), detect }
+        Browser { name, manifests: detect.join("NativeMessagingHosts"), detect }
     };
     vec![
         chromium("Google Chrome", "google-chrome"),
@@ -45,7 +37,6 @@ pub fn browsers() -> Vec<Browser> {
         chromium("Microsoft Edge", "microsoft-edge"),
         chromium("Vivaldi", "vivaldi"),
         chromium("Opera", "opera"),
-        Browser { name: "Firefox", kind: Kind::Firefox, detect: home.join(".mozilla"), manifests: home.join(".mozilla/native-messaging-hosts") },
     ]
 }
 
@@ -53,37 +44,32 @@ pub fn browsers() -> Vec<Browser> {
 pub fn browsers() -> Vec<Browser> {
     // Windows registers hosts in the registry; the manifest lives in our data dir.
     let dir = crate::ipc::data_dir();
-    let b = |name, kind| Browser { name, kind, detect: dir.clone(), manifests: dir.clone() };
-    vec![b("Google Chrome", Kind::Chromium), b("Microsoft Edge", Kind::Chromium), b("Brave", Kind::Chromium), b("Firefox", Kind::Firefox)]
+    let b = |name| Browser { name, detect: dir.clone(), manifests: dir.clone() };
+    vec![b("Google Chrome"), b("Microsoft Edge"), b("Brave")]
 }
 
 fn manifest_file(b: &Browser) -> PathBuf {
-    let suffix = match (cfg!(windows), b.kind) {
-        (false, _) => "",
-        (true, Kind::Chromium) => ".chromium",
-        (true, Kind::Firefox) => ".firefox",
-    };
+    let suffix = if cfg!(windows) { ".chromium" } else { "" };
     b.manifests.join(format!("{HOST_NAME}{suffix}.json"))
 }
 
-pub fn manifest_json(kind: Kind, exe: &Path) -> serde_json::Value {
-    let mut m = json!({ "name": HOST_NAME, "description": "SDM download manager", "path": exe, "type": "stdio" });
-    match kind {
-        Kind::Chromium => {
-            let origins: Vec<String> = CHROMIUM_EXTENSION_ID
-                .split([',', '\n', '\r', ' ', '\t'])
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("chrome-extension://{id}/"))
-                .collect();
-            m["allowed_origins"] = json!(origins);
-        }
-        Kind::Firefox => m["allowed_extensions"] = json!([FIREFOX_EXTENSION_ID]),
-    }
-    m
+pub fn manifest_json(exe: &Path) -> serde_json::Value {
+    let origins: Vec<String> = CHROMIUM_EXTENSION_ID
+        .split([',', '\n', '\r', ' ', '\t'])
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
+    json!({
+        "name": HOST_NAME,
+        "description": "SDM download manager",
+        "path": exe,
+        "type": "stdio",
+        "allowed_origins": origins,
+    })
 }
 
-/// Register `exe` (the sdm binary) as native host with every browser found.
+/// Register `exe` (the sdm binary) as native host with every Chromium browser found.
 /// Returns the names configured.
 pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
     let mut done = Vec::new();
@@ -93,7 +79,7 @@ pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
         }
         std::fs::create_dir_all(&b.manifests)?;
         let file = manifest_file(&b);
-        std::fs::write(&file, serde_json::to_vec_pretty(&manifest_json(b.kind, exe))?)?;
+        std::fs::write(&file, serde_json::to_vec_pretty(&manifest_json(exe))?)?;
         #[cfg(windows)]
         register_windows(&b, &file)?;
         done.push(b.name.to_string());
@@ -140,6 +126,54 @@ fn linux_external_extension_dirs(browser_name: &str) -> &'static [&'static str] 
     }
 }
 
+#[cfg(target_os = "linux")]
+fn has_extension_in_profiles(detect: &Path, ext_id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(detect) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_dir() && path.join("Extensions").join(ext_id).is_dir()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn pending_external_extension_target_for<'a, P: AsRef<Path>>(detect: &Path, ext_dirs: &[P], ext_id: &str) -> Option<PathBuf> {
+    if !detect.exists() || has_extension_in_profiles(detect, ext_id) {
+        return None;
+    }
+    let file_name = format!("{ext_id}.json");
+    if ext_dirs.iter().any(|dir| dir.as_ref().join(&file_name).is_file()) {
+        return None;
+    }
+    ext_dirs
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|dir| dir.parent().is_some_and(Path::exists))
+        .map(|dir| dir.join(&file_name))
+}
+
+/// Detected Linux browsers whose published Chrome Web Store extension is neither
+/// already installed in a profile nor provisioned in a system external-extensions dir.
+#[cfg(target_os = "linux")]
+pub fn pending_external_extension_targets() -> Vec<(&'static str, PathBuf)> {
+    browsers()
+        .into_iter()
+        .filter_map(|b| {
+            let dirs = linux_external_extension_dirs(b.name);
+            pending_external_extension_target_for(&b.detect, dirs, CHROME_WEB_STORE_ID).map(|p| (b.name, p))
+        })
+        .collect()
+}
+
+/// Print `<browser>\t<target_json_path>` lines for browsers needing system-wide extension registration.
+pub fn print_external_extension_targets() {
+    #[cfg(target_os = "linux")]
+    for (name, path) in pending_external_extension_targets() {
+        println!("{name}\t{}", path.display());
+    }
+}
+
 /// Provision the published Chrome Web Store extension for detected Chromium browsers
 /// where supported without elevation (Windows HKCU) or when running privileged (Linux system dirs).
 pub fn install_external_extensions() -> Vec<String> {
@@ -149,7 +183,7 @@ pub fn install_external_extensions() -> Vec<String> {
         let Ok(body) = serde_json::to_vec_pretty(&external_extension_json()) else {
             return provisioned;
         };
-        for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium && b.detect.exists()) {
+        for b in browsers().into_iter().filter(|b| b.detect.exists()) {
             for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
                 let Some(parent) = dir.parent() else { continue };
                 if !parent.exists() {
@@ -166,7 +200,7 @@ pub fn install_external_extensions() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+        for b in browsers() {
             let key = windows_ext_reg_key(&b);
             if reg_add(&key, Some("update_url"), "REG_SZ", CWS_UPDATE_URL).is_ok() {
                 provisioned.push(b.name.to_string());
@@ -178,13 +212,13 @@ pub fn install_external_extensions() -> Vec<String> {
 
 pub fn uninstall_external_extensions() {
     #[cfg(target_os = "linux")]
-    for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+    for b in browsers() {
         for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
             let _ = std::fs::remove_file(dir.join(format!("{CHROME_WEB_STORE_ID}.json")));
         }
     }
     #[cfg(windows)]
-    for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+    for b in browsers() {
         reg_delete(&windows_ext_reg_key(&b));
     }
 }
@@ -198,7 +232,6 @@ pub fn ytdlp_browser_key(b: &Browser) -> &'static str {
         "Microsoft Edge" => "edge",
         "Vivaldi" => "vivaldi",
         "Opera" => "opera",
-        "Firefox" => "firefox",
         _ => "chrome",
     }
 }
@@ -219,10 +252,9 @@ pub fn is_installed() -> bool {
 
 #[cfg(windows)]
 fn windows_host_reg_key(b: &Browser) -> String {
-    match (b.kind, b.name) {
-        (Kind::Firefox, _) => format!("HKCU\\Software\\Mozilla\\NativeMessagingHosts\\{HOST_NAME}"),
-        (_, "Microsoft Edge") => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{HOST_NAME}"),
-        (_, "Brave") => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{HOST_NAME}"),
+    match b.name {
+        "Microsoft Edge" => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{HOST_NAME}"),
+        "Brave" => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{HOST_NAME}"),
         _ => format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{HOST_NAME}"),
     }
 }
@@ -425,7 +457,6 @@ const COMMON_FILES: &[(&str, &[u8])] = bundled!(
     "icons/icon128.png",
 );
 const MANIFEST_CHROMIUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manifest.chromium.json"));
-const MANIFEST_FIREFOX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manifest.firefox.json"));
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
@@ -437,18 +468,15 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(path, bytes)
 }
 
-/// Write the two ready-to-load extension folders under `base`:
-/// `base/chromium` (Chrome, Edge, Brave, ...) and `base/firefox`.
-pub fn extract_extension(base: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let out = |sub: &str, manifest: &[u8]| -> io::Result<PathBuf> {
-        let dir = base.join(sub);
-        for (name, bytes) in COMMON_FILES {
-            write_if_changed(&dir.join(name), bytes)?;
-        }
-        write_if_changed(&dir.join("manifest.json"), manifest)?;
-        Ok(dir)
-    };
-    Ok((out("chromium", MANIFEST_CHROMIUM)?, out("firefox", MANIFEST_FIREFOX)?))
+/// Write the Chromium extension folder under `base/chromium` (and remove any stale legacy `firefox/` dir).
+pub fn extract_extension(base: &Path) -> io::Result<PathBuf> {
+    let _ = std::fs::remove_dir_all(base.join("firefox"));
+    let dir = base.join("chromium");
+    for (name, bytes) in COMMON_FILES {
+        write_if_changed(&dir.join(name), bytes)?;
+    }
+    write_if_changed(&dir.join("manifest.json"), MANIFEST_CHROMIUM)?;
+    Ok(dir)
 }
 
 // ---- launcher entry (Linux) ----------------------------------------------------
@@ -637,16 +665,51 @@ mod tests {
     fn bundled_extension_manifests_use_workspace_version() {
         let root = std::env::temp_dir().join(format!("sdm-ext-ver-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (cr, ff) = extract_extension(&root).unwrap();
+        let cr = extract_extension(&root).unwrap();
         let needle = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
         assert!(std::fs::read_to_string(cr.join("manifest.json")).unwrap().contains(&needle));
-        assert!(std::fs::read_to_string(ff.join("manifest.json")).unwrap().contains(&needle));
         assert!(cr.join("content.js").exists());
-        assert!(ff.join("content.js").exists());
-        let host = manifest_json(Kind::Chromium, Path::new("/usr/bin/sdm"));
+        let host = manifest_json(Path::new("/usr/bin/sdm"));
         let origins = host["allowed_origins"].as_array().unwrap();
         assert!(origins.iter().any(|v| v.as_str().unwrap().contains(CHROME_WEB_STORE_ID)));
         assert_eq!(external_extension_json()["external_update_url"], CWS_UPDATE_URL);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_external_extension_target_checks_profiles_and_system_dirs() {
+        let root = std::env::temp_dir().join(format!("sdm-ext-target-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let detect = root.join("config/google-chrome");
+        let sys_parent_missing = root.join("missing/chrome");
+        let sys_parent_ok = root.join("usr/share/google-chrome");
+        let sys_dir_missing = sys_parent_missing.join("extensions");
+        let sys_dir_ok = sys_parent_ok.join("extensions");
+        let dirs = [&sys_dir_missing, &sys_dir_ok];
+
+        // Browser not detected yet -> nothing pending.
+        assert_eq!(pending_external_extension_target_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
+
+        // Browser profile exists, extension absent -> picks first existing parent dir.
+        std::fs::create_dir_all(detect.join("Default")).unwrap();
+        std::fs::create_dir_all(&sys_parent_ok).unwrap();
+        assert_eq!(
+            pending_external_extension_target_for(&detect, &dirs, CHROME_WEB_STORE_ID),
+            Some(sys_dir_ok.join(format!("{CHROME_WEB_STORE_ID}.json")))
+        );
+
+        // Once system JSON exists -> nothing pending.
+        std::fs::create_dir_all(&sys_dir_ok).unwrap();
+        let json_path = sys_dir_ok.join(format!("{CHROME_WEB_STORE_ID}.json"));
+        std::fs::write(&json_path, b"{}").unwrap();
+        assert_eq!(pending_external_extension_target_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
+
+        // If system JSON removed, but extension installed in a user profile -> nothing pending.
+        std::fs::remove_file(&json_path).unwrap();
+        std::fs::create_dir_all(detect.join("Profile 1/Extensions").join(CHROME_WEB_STORE_ID)).unwrap();
+        assert_eq!(pending_external_extension_target_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

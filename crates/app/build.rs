@@ -1,20 +1,18 @@
 fn main() {
     let ver = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    for name in ["manifest.chromium.json", "manifest.firefox.json"] {
-        let src = std::fs::read_to_string(format!("../../extension/{name}")).expect(name);
-        let stamped: String = src
-            .lines()
-            .map(|l| {
-                if l.trim_start().starts_with("\"version\":") {
-                    format!("  \"version\": \"{ver}\",\n")
-                } else {
-                    format!("{l}\n")
-                }
-            })
-            .collect();
-        std::fs::write(out_dir.join(name), stamped).expect("write stamped manifest");
-    }
+    let src = std::fs::read_to_string("../../extension/manifest.chromium.json").expect("manifest.chromium.json");
+    let stamped: String = src
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("\"version\":") {
+                format!("  \"version\": \"{ver}\",\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    std::fs::write(out_dir.join("manifest.chromium.json"), stamped).expect("write stamped manifest");
 
     // Bake the fixed Chromium extension ID into the binary.
     let id = std::fs::read_to_string("../../extension/EXTENSION_ID").expect("extension/EXTENSION_ID");

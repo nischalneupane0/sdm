@@ -3,7 +3,7 @@
 (function () {
   'use strict';
 
-  const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
+  const api = typeof chrome !== 'undefined' ? chrome : null;
   if (!api || !api.runtime) return;
   const inIncognito = Boolean(api.extension && api.extension.inIncognitoContext);
 
@@ -18,16 +18,10 @@
   try {
     if (api.storage && api.storage.local) {
       const defaults = { enabled: true, minSizeMB: 0 };
-      if (typeof browser !== 'undefined') {
-        Promise.resolve(api.storage.local.get(defaults)).then((v) => {
-          if (v) Object.assign(settings, v);
-        }).catch(() => {});
-      } else {
-        api.storage.local.get(defaults, (v) => {
-          void api.runtime.lastError;
-          if (v) Object.assign(settings, v);
-        });
-      }
+      api.storage.local.get(defaults, (v) => {
+        void api.runtime.lastError;
+        if (v) Object.assign(settings, v);
+      });
       if (api.storage.onChanged) {
         api.storage.onChanged.addListener((changes, area) => {
           if (area !== 'local') return;
@@ -63,13 +57,9 @@
 
   function notifyBackground(msg) {
     try {
-      if (typeof browser !== 'undefined') {
-        Promise.resolve(api.runtime.sendMessage(msg)).catch(() => {});
-      } else {
-        api.runtime.sendMessage(msg, () => {
-          void (api.runtime && api.runtime.lastError);
-        });
-      }
+      api.runtime.sendMessage(msg, () => {
+        void (api.runtime && api.runtime.lastError);
+      });
     } catch (_) { /* ignore */ }
   }
 
@@ -106,9 +96,6 @@
   }
 
   function sendToBackground(msg) {
-    if (typeof browser !== 'undefined') {
-      return Promise.resolve(api.runtime.sendMessage(msg)).catch(() => null);
-    }
     return new Promise((resolve) => {
       try {
         api.runtime.sendMessage(msg, (res) => {

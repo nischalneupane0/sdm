@@ -307,7 +307,7 @@ export component ExtensionPage inherits Rectangle {
                 title: "Status";
                 divider: false;
                 Text {
-                    text: root.ext-state == ExtState.connected ? "Connected" : root.ext-state == ExtState.ready ? "Ready" : "Not set up";
+                    text: root.ext-state == ExtState.connected ? "Connected" : root.ext-state == ExtState.ready ? "Ready" : "Not linked";
                     color: root.ext-state == ExtState.connected ? Theme.success : root.ext-state == ExtState.ready ? Theme.accent-text : Theme.warning;
                     font-size: 14px;
                     font-weight: 700;
@@ -318,21 +318,8 @@ export component ExtensionPage inherits Rectangle {
                 Button { text: "Chrome Web Store"; suggested: true; clicked => { root.open-store(); } }
             }
             Row {
-                title: "Native host & local files";
-                Button { text: root.ext-state == ExtState.not-set-up ? "Set Up" : "Set Up Again"; suggested: root.ext-state == ExtState.not-set-up; clicked => { root.setup(); } }
-            }
-        }
-
-        Group {
-            title: "Manual / Firefox targets";
-            Row {
-                title: "Chromium (unpacked)";
-                divider: false;
-                Text { text: "chromium/"; color: Theme.dim; font-size: 13px; }
-            }
-            Row {
-                title: "Firefox (temporary add-on)";
-                Text { text: "firefox/manifest.json"; color: Theme.dim; font-size: 13px; }
+                title: "Browser link (Native Host)";
+                Button { text: root.ext-state == ExtState.not-set-up ? "Link Browsers" : "Re-link Browsers"; suggested: root.ext-state == ExtState.not-set-up; clicked => { root.setup(); } }
             }
         }
     }
