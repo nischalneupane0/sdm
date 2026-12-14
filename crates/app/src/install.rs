@@ -7,8 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const HOST_NAME: &str = "com.sdm.host";
-/// Fixed ID of the Chromium extension (derived from the key in its manifest).
+/// Fixed ID(s) of the Chromium extension (unpacked local ID + published Chrome Web Store ID).
 pub const CHROMIUM_EXTENSION_ID: &str = env!("SDM_EXTENSION_ID");
+pub const CHROME_WEB_STORE_ID: &str = "lfadnbjagnoinfeampaijibgbapeddbh";
+pub const CHROME_WEB_STORE_URL: &str = "https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh";
+const CWS_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
 pub const FIREFOX_EXTENSION_ID: &str = "sdm@local.sdm";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -97,6 +100,7 @@ pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
     }
     #[cfg(windows)]
     let _ = register_windows_uninstall(exe);
+    let _ = install_external_extensions();
     Ok(done)
 }
 
@@ -113,9 +117,76 @@ pub fn uninstall_native_host() -> Vec<String> {
         })
         .map(|b| b.name.to_string())
         .collect();
+    uninstall_external_extensions();
     #[cfg(windows)]
     unregister_windows_uninstall();
     removed
+}
+
+pub fn external_extension_json() -> serde_json::Value {
+    json!({ "external_update_url": CWS_UPDATE_URL })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_external_extension_dirs(browser_name: &str) -> &'static [&'static str] {
+    match browser_name {
+        "Google Chrome" => &["/usr/share/google-chrome/extensions", "/opt/google/chrome/extensions"],
+        "Chromium" => &["/usr/share/chromium/extensions"],
+        "Brave" => &["/opt/brave.com/brave/extensions"],
+        "Microsoft Edge" => &["/usr/share/microsoft-edge/extensions"],
+        "Vivaldi" => &["/opt/vivaldi/extensions"],
+        "Opera" => &["/usr/share/opera/extensions"],
+        _ => &[],
+    }
+}
+
+/// Provision the published Chrome Web Store extension for detected Chromium browsers
+/// where supported without elevation (Windows HKCU) or when running privileged (Linux system dirs).
+pub fn install_external_extensions() -> Vec<String> {
+    let mut provisioned = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(body) = serde_json::to_vec_pretty(&external_extension_json()) else {
+            return provisioned;
+        };
+        for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium && b.detect.exists()) {
+            for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
+                let Some(parent) = dir.parent() else { continue };
+                if !parent.exists() {
+                    continue;
+                }
+                if std::fs::create_dir_all(dir).is_ok()
+                    && std::fs::write(dir.join(format!("{CHROME_WEB_STORE_ID}.json")), &body).is_ok()
+                {
+                    provisioned.push(b.name.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+            let key = windows_ext_reg_key(&b);
+            if reg_add(&key, Some("update_url"), "REG_SZ", CWS_UPDATE_URL).is_ok() {
+                provisioned.push(b.name.to_string());
+            }
+        }
+    }
+    provisioned
+}
+
+pub fn uninstall_external_extensions() {
+    #[cfg(target_os = "linux")]
+    for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+        for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
+            let _ = std::fs::remove_file(dir.join(format!("{CHROME_WEB_STORE_ID}.json")));
+        }
+    }
+    #[cfg(windows)]
+    for b in browsers().into_iter().filter(|b| b.kind == Kind::Chromium) {
+        reg_delete(&windows_ext_reg_key(&b));
+    }
 }
 
 /// Map a detected browser to `yt-dlp`'s `--cookies-from-browser` identifier.
@@ -153,6 +224,15 @@ fn windows_host_reg_key(b: &Browser) -> String {
         (_, "Microsoft Edge") => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{HOST_NAME}"),
         (_, "Brave") => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{HOST_NAME}"),
         _ => format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{HOST_NAME}"),
+    }
+}
+
+#[cfg(windows)]
+fn windows_ext_reg_key(b: &Browser) -> String {
+    match b.name {
+        "Microsoft Edge" => format!("HKCU\\Software\\Microsoft\\Edge\\Extensions\\{CHROME_WEB_STORE_ID}"),
+        "Brave" => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\Extensions\\{CHROME_WEB_STORE_ID}"),
+        _ => format!("HKCU\\Software\\Google\\Chrome\\Extensions\\{CHROME_WEB_STORE_ID}"),
     }
 }
 
@@ -563,6 +643,10 @@ mod tests {
         assert!(std::fs::read_to_string(ff.join("manifest.json")).unwrap().contains(&needle));
         assert!(cr.join("content.js").exists());
         assert!(ff.join("content.js").exists());
+        let host = manifest_json(Kind::Chromium, Path::new("/usr/bin/sdm"));
+        let origins = host["allowed_origins"].as_array().unwrap();
+        assert!(origins.iter().any(|v| v.as_str().unwrap().contains(CHROME_WEB_STORE_ID)));
+        assert_eq!(external_extension_json()["external_update_url"], CWS_UPDATE_URL);
         let _ = std::fs::remove_dir_all(&root);
     }
 

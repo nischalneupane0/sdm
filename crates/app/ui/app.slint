@@ -157,6 +157,7 @@ export component MainWindow inherits Window {
     callback settings-changed();
     callback limits-changed();
     callback setup-extension();
+    callback open-extension-store();
     callback pause-all();
     callback resume-all();
     callback clear-done();
@@ -452,6 +453,7 @@ export component MainWindow inherits Window {
                             vertical-stretch: 1;
                             ext-state: root.ext-state;
                             setup => { root.setup-extension(); }
+                            open-store => { root.open-extension-store(); }
                         }
                     }
                 }

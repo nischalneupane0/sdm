@@ -99,15 +99,12 @@ SDM updates itself in place without losing your download history or settings:
 
 ## 🧩 Browser Extension Setup
 
-1. Launch **SDM**, open **Browser Extension** in the sidebar, and click **Set Up** (or run `sdm --install` in a terminal). This registers the native messaging host and unpacks the extension files.
-2. **Chrome / Edge / Brave**:
-   - Navigate to `chrome://extensions`
-   - Enable **Developer mode** (top-right toggle)
-   - Click **Load unpacked** and select the `chromium` folder inside your SDM data directory.
-   - To build store-ready zip archives (`dist/sdm-chromium.zip` and `dist/sdm-firefox.zip`), run `./scripts/pack-extension.sh`.
-3. **Firefox**:
-   - Navigate to `about:debugging` → **This Firefox**
-   - Click **Load Temporary Add-on** and select `firefox/manifest.json`.
+1. **Chrome / Edge / Brave / Chromium**:
+   - Install [**SDM Download Capture**](https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh) from the Chrome Web Store.
+   - Launch **SDM**, open **Browser Extension** in the sidebar, and click **Set Up** (or run `sdm --install`) to link the native messaging host with your installed browsers. On Windows, `sdm --install` / **Set Up** also registers the Store extension automatically across Chrome, Edge, and Brave (`HKCU`, enabled on next browser restart after clicking **Enable**).
+   - *(Optional unpacked/store build)* Select `chromium/` from SDM's extension folder via **Load unpacked**, or build store zips (`dist/sdm-chromium.zip` / `dist/sdm-firefox.zip`) with `./scripts/pack-extension.sh`.
+2. **Firefox**:
+   - Run **Set Up** / `sdm --install`, navigate to `about:debugging` → **This Firefox**, click **Load Temporary Add-on**, and select `firefox/manifest.json`.
 
 See [PRIVACY.md](PRIVACY.md) for the extension privacy policy.
 

@@ -2080,8 +2080,12 @@ impl Ctl {
         {
             ui.set_ext_state(ExtState::Ready);
         }
-        sys::open(&dir);
-        self.toast(&format!("Linked with {}. Now load the extension", names.join(", ")));
+        if names.iter().any(|n| n == "Firefox") {
+            sys::open(&dir);
+            self.toast(&format!("Linked with {}. Install from Chrome Web Store or load firefox/", names.join(", ")));
+        } else {
+            self.toast(&format!("Linked with {}. Install SDM Download Capture from Chrome Web Store", names.join(", ")));
+        }
     }
 
     // ---- window lifecycle ----------------------------------------------------------
@@ -2770,6 +2774,7 @@ impl App {
             on_copy_link => |c, id| c.copy_link(id);
             on_browse_folder => |c| c.browse_folder();
             on_setup_extension => |c| c.setup_extension();
+            on_open_extension_store => |_c| sys::open(std::path::Path::new(install::CHROME_WEB_STORE_URL));
             on_limits_changed => |c| c.apply_limits();
             on_pause_all => |c| c.pause_all();
             on_resume_all => |c| c.resume_all();

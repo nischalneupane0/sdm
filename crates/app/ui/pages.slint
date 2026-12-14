@@ -297,6 +297,7 @@ export component PreferencesPage inherits Rectangle {
 export component ExtensionPage inherits Rectangle {
     in property <ExtState> ext-state;
     callback setup();
+    callback open-store();
 
     ScrollPage {
 
@@ -313,20 +314,24 @@ export component ExtensionPage inherits Rectangle {
                 }
             }
             Row {
-                title: "Native host & extension";
+                title: "Chrome / Edge / Brave";
+                Button { text: "Chrome Web Store"; suggested: true; clicked => { root.open-store(); } }
+            }
+            Row {
+                title: "Native host & local files";
                 Button { text: root.ext-state == ExtState.not-set-up ? "Set Up" : "Set Up Again"; suggested: root.ext-state == ExtState.not-set-up; clicked => { root.setup(); } }
             }
         }
 
         Group {
-            title: "Extension targets";
+            title: "Manual / Firefox targets";
             Row {
-                title: "Chromium";
+                title: "Chromium (unpacked)";
                 divider: false;
                 Text { text: "chromium/"; color: Theme.dim; font-size: 13px; }
             }
             Row {
-                title: "Firefox";
+                title: "Firefox (temporary add-on)";
                 Text { text: "firefox/manifest.json"; color: Theme.dim; font-size: 13px; }
             }
         }
