@@ -11,7 +11,6 @@ pub const HOST_NAME: &str = "com.sdm.host";
 pub const CHROMIUM_EXTENSION_ID: &str = env!("SDM_EXTENSION_ID");
 pub const CHROME_WEB_STORE_ID: &str = "lfadnbjagnoinfeampaijibgbapeddbh";
 pub const CHROME_WEB_STORE_URL: &str = "https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh";
-const CWS_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
 
 #[derive(Clone, Debug)]
 pub struct Browser {
@@ -87,7 +86,6 @@ pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
     }
     #[cfg(windows)]
     let _ = register_windows_uninstall(exe);
-    let _ = install_external_extensions();
     Ok(done)
 }
 
@@ -104,167 +102,9 @@ pub fn uninstall_native_host() -> Vec<String> {
         })
         .map(|b| b.name.to_string())
         .collect();
-    uninstall_external_extensions();
     #[cfg(windows)]
     unregister_windows_uninstall();
     removed
-}
-
-pub fn external_extension_json() -> serde_json::Value {
-    json!({ "external_update_url": CWS_UPDATE_URL })
-}
-
-#[cfg(target_os = "linux")]
-fn linux_external_extension_dirs(browser_name: &str) -> &'static [&'static str] {
-    match browser_name {
-        "Google Chrome" => &["/usr/share/google-chrome/extensions", "/opt/google/chrome/extensions"],
-        "Chromium" => &["/usr/share/chromium/extensions"],
-        "Brave" => &["/opt/brave.com/brave/extensions"],
-        "Brave Origin" => &["/opt/brave.com/brave-origin/extensions"],
-        "Microsoft Edge" => &["/usr/share/microsoft-edge/extensions"],
-        "Vivaldi" => &["/opt/vivaldi/extensions"],
-        "Opera" => &["/usr/share/opera/extensions"],
-        _ => &[],
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExternalExtensionAction {
-    Provision(PathBuf),
-    WebStoreFallback,
-}
-
-#[cfg(target_os = "linux")]
-fn has_extension_in_profiles(detect: &Path, ext_id: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(detect) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_dir() && path.join("Extensions").join(ext_id).is_dir()
-    })
-}
-
-/// Returns true if any browser profile previously manually removed `ext_id`, causing Chromium
-/// to ignore external `.json` provisioning until installed explicitly from Chrome Web Store.
-#[cfg(target_os = "linux")]
-fn has_external_uninstall(detect: &Path, ext_id: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(detect) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let prefs = entry.path().join("Preferences");
-        let Ok(text) = std::fs::read_to_string(&prefs) else {
-            return false;
-        };
-        if !text.contains(ext_id) {
-            return false;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return false;
-        };
-        val.get("extensions")
-            .and_then(|e| e.get("external_uninstalls"))
-            .and_then(|u| u.as_array())
-            .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(ext_id)))
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn pending_external_extension_action_for<P: AsRef<Path>>(
-    detect: &Path,
-    ext_dirs: &[P],
-    ext_id: &str,
-) -> Option<ExternalExtensionAction> {
-    if !detect.exists() || has_extension_in_profiles(detect, ext_id) {
-        return None;
-    }
-    if has_external_uninstall(detect, ext_id) {
-        return Some(ExternalExtensionAction::WebStoreFallback);
-    }
-    let file_name = format!("{ext_id}.json");
-    if ext_dirs.iter().any(|dir| dir.as_ref().join(&file_name).is_file()) {
-        return None;
-    }
-    ext_dirs
-        .iter()
-        .map(AsRef::as_ref)
-        .find(|dir| dir.parent().is_some_and(Path::exists))
-        .map(|dir| ExternalExtensionAction::Provision(dir.join(&file_name)))
-}
-
-/// Detected Linux browsers whose published Chrome Web Store extension is missing, along with
-/// whether it can be system-provisioned or requires direct Chrome Web Store install.
-#[cfg(target_os = "linux")]
-fn pending_external_extension_targets() -> Vec<(&'static str, ExternalExtensionAction)> {
-    browsers()
-        .into_iter()
-        .filter_map(|b| {
-            let dirs = linux_external_extension_dirs(b.name);
-            pending_external_extension_action_for(&b.detect, dirs, CHROME_WEB_STORE_ID).map(|a| (b.name, a))
-        })
-        .collect()
-}
-
-/// Print `<browser>\t<target_json_path|webstore>` lines for browsers needing extension setup.
-pub fn print_external_extension_targets() {
-    #[cfg(target_os = "linux")]
-    for (name, action) in pending_external_extension_targets() {
-        match action {
-            ExternalExtensionAction::Provision(path) => println!("{name}\t{}", path.display()),
-            ExternalExtensionAction::WebStoreFallback => println!("{name}\twebstore"),
-        }
-    }
-}
-
-/// Provision the published Chrome Web Store extension for detected Chromium browsers
-/// where supported without elevation (Windows HKCU) or when running privileged (Linux system dirs).
-pub fn install_external_extensions() -> Vec<String> {
-    let mut provisioned = Vec::new();
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(body) = serde_json::to_vec_pretty(&external_extension_json()) else {
-            return provisioned;
-        };
-        for b in browsers().into_iter().filter(|b| b.detect.exists()) {
-            for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
-                let Some(parent) = dir.parent() else { continue };
-                if !parent.exists() {
-                    continue;
-                }
-                if std::fs::create_dir_all(dir).is_ok()
-                    && std::fs::write(dir.join(format!("{CHROME_WEB_STORE_ID}.json")), &body).is_ok()
-                {
-                    provisioned.push(b.name.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        for b in browsers() {
-            let key = windows_ext_reg_key(&b);
-            if reg_add(&key, Some("update_url"), "REG_SZ", CWS_UPDATE_URL).is_ok() {
-                provisioned.push(b.name.to_string());
-            }
-        }
-    }
-    provisioned
-}
-
-pub fn uninstall_external_extensions() {
-    #[cfg(target_os = "linux")]
-    for b in browsers() {
-        for dir in linux_external_extension_dirs(b.name).iter().map(Path::new) {
-            let _ = std::fs::remove_file(dir.join(format!("{CHROME_WEB_STORE_ID}.json")));
-        }
-    }
-    #[cfg(windows)]
-    for b in browsers() {
-        reg_delete(&windows_ext_reg_key(&b));
-    }
 }
 
 /// Map a detected browser to `yt-dlp`'s `--cookies-from-browser` identifier.
@@ -300,15 +140,6 @@ fn windows_host_reg_key(b: &Browser) -> String {
         "Microsoft Edge" => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{HOST_NAME}"),
         "Brave" => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{HOST_NAME}"),
         _ => format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{HOST_NAME}"),
-    }
-}
-
-#[cfg(windows)]
-fn windows_ext_reg_key(b: &Browser) -> String {
-    match b.name {
-        "Microsoft Edge" => format!("HKCU\\Software\\Microsoft\\Edge\\Extensions\\{CHROME_WEB_STORE_ID}"),
-        "Brave" => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\Extensions\\{CHROME_WEB_STORE_ID}"),
-        _ => format!("HKCU\\Software\\Google\\Chrome\\Extensions\\{CHROME_WEB_STORE_ID}"),
     }
 }
 
@@ -716,60 +547,6 @@ mod tests {
         let host = manifest_json(Path::new("/usr/bin/sdm"));
         let origins = host["allowed_origins"].as_array().unwrap();
         assert!(origins.iter().any(|v| v.as_str().unwrap().contains(CHROME_WEB_STORE_ID)));
-        assert_eq!(external_extension_json()["external_update_url"], CWS_UPDATE_URL);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn pending_external_extension_target_checks_profiles_and_system_dirs() {
-        let root = std::env::temp_dir().join(format!("sdm-ext-target-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let detect = root.join("config/google-chrome");
-        let sys_parent_missing = root.join("missing/chrome");
-        let sys_parent_ok = root.join("usr/share/google-chrome");
-        let sys_dir_missing = sys_parent_missing.join("extensions");
-        let sys_dir_ok = sys_parent_ok.join("extensions");
-        let dirs = [&sys_dir_missing, &sys_dir_ok];
-
-        // Browser not detected yet -> nothing pending.
-        assert_eq!(pending_external_extension_action_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
-
-        // Browser profile exists, extension absent -> picks first existing parent dir.
-        std::fs::create_dir_all(detect.join("Default")).unwrap();
-        std::fs::create_dir_all(&sys_parent_ok).unwrap();
-        assert_eq!(
-            pending_external_extension_action_for(&detect, &dirs, CHROME_WEB_STORE_ID),
-            Some(ExternalExtensionAction::Provision(
-                sys_dir_ok.join(format!("{CHROME_WEB_STORE_ID}.json"))
-            ))
-        );
-
-        // Once system JSON exists -> nothing pending.
-        std::fs::create_dir_all(&sys_dir_ok).unwrap();
-        let json_path = sys_dir_ok.join(format!("{CHROME_WEB_STORE_ID}.json"));
-        std::fs::write(&json_path, b"{}").unwrap();
-        assert_eq!(pending_external_extension_action_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
-
-        // If user previously removed the external extension in browser Preferences -> Web Store fallback.
-        std::fs::write(
-            detect.join("Default/Preferences"),
-            serde_json::to_vec(&json!({
-                "extensions": { "external_uninstalls": [CHROME_WEB_STORE_ID] }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            pending_external_extension_action_for(&detect, &dirs, CHROME_WEB_STORE_ID),
-            Some(ExternalExtensionAction::WebStoreFallback)
-        );
-
-        // If extension is later installed in a user profile -> nothing pending even with prior external_uninstalls.
-        std::fs::remove_file(&json_path).unwrap();
-        std::fs::create_dir_all(detect.join("Profile 1/Extensions").join(CHROME_WEB_STORE_ID)).unwrap();
-        assert_eq!(pending_external_extension_action_for(&detect, &dirs, CHROME_WEB_STORE_ID), None);
-
         let _ = std::fs::remove_dir_all(&root);
     }
 

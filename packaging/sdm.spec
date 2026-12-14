@@ -4,8 +4,6 @@
 # or its royalty-free desktop license. "GPL-3.0-only" is a safe default until you decide.
 # The binary is already stripped; skip the slow debuginfo/debugsource subpackages.
 %global debug_package %{nil}
-%global ext_id lfadnbjagnoinfeampaijibgbapeddbh
-%global ext_update_url https://clients2.google.com/service/update2/crx
 
 Name:           sdm
 # Actual version comes from Cargo.toml (stamped by packaging/make-rpm.sh).
@@ -46,19 +44,6 @@ done
 
 install -Dm644 packaging/icons/sdm.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sdm.svg
 
-for d in \
-  %{buildroot}%{_datadir}/google-chrome/extensions \
-  %{buildroot}%{_datadir}/chromium/extensions \
-  %{buildroot}%{_datadir}/microsoft-edge/extensions \
-  %{buildroot}%{_datadir}/opera/extensions \
-  %{buildroot}/opt/brave.com/brave/extensions \
-  %{buildroot}/opt/brave.com/brave-origin/extensions \
-  %{buildroot}/opt/vivaldi/extensions
-do
-  install -d "$d"
-  printf '{\n  "external_update_url": "%s"\n}\n' "%{ext_update_url}" > "$d/%{ext_id}.json"
-done
-
 %post
 touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
 
@@ -73,13 +58,6 @@ fi
 %{_datadir}/applications/sdm.desktop
 %{_datadir}/icons/hicolor/*/apps/sdm.png
 %{_datadir}/icons/hicolor/scalable/apps/sdm.svg
-%{_datadir}/google-chrome/extensions/%{ext_id}.json
-%{_datadir}/chromium/extensions/%{ext_id}.json
-%{_datadir}/microsoft-edge/extensions/%{ext_id}.json
-%{_datadir}/opera/extensions/%{ext_id}.json
-/opt/brave.com/brave/extensions/%{ext_id}.json
-/opt/brave.com/brave-origin/extensions/%{ext_id}.json
-/opt/vivaldi/extensions/%{ext_id}.json
 
 %changelog
 * Fri Oct 23 2026 SDM <sdm@example.invalid> - 1.0.0-1

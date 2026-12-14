@@ -30,7 +30,6 @@ fn main() {
             }
         }
         Some("--install") => std::process::exit(install_cli()),
-        Some("--external-extension-targets") => install::print_external_extension_targets(),
         // Invoked silently by Windows Settings -> Apps / Control Panel.
         Some("--uninstall") => uninstall_cli(),
         _ => {

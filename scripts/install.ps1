@@ -102,8 +102,12 @@
         $verPart = if ($newVer) { " v$newVer" } else { '' }
         $note = if ($oldVer -and $newVer -and $oldVer -ne $newVer) { " (updated from v$oldVer)" } else { '' }
         Write-Part "$symOk SDM$verPart installed$note" 'Green'; Write-Host ''
-        Write-Kv 'Location' $exe
-        Write-Kv 'Run' 'sdm'
+        $extUrl = 'https://chromewebstore.google.com/detail/lfadnbjagnoinfeampaijibgbapeddbh'
+        Write-Host '  Install this extension to capture downloads:'
+        Write-Part "  $extUrl" 'Cyan'; Write-Host ''
+        if (-not $env:SDM_NO_OPEN) {
+            try { Start-Process $extUrl | Out-Null } catch {}
+        }
         if ($pathAdded) {
             Write-Warn 'added install folder to PATH; restart existing terminals to pick it up'
         }
