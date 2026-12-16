@@ -2747,6 +2747,14 @@ impl App {
         let update_enabled = cfg.ipc;
         let check_updates = update_enabled && update::should_check_background(&cfg.data_dir);
         let pending_whats_new = update::take_updated_release(&cfg.data_dir);
+        #[cfg(windows)]
+        if update_enabled
+            && pending_whats_new.is_some()
+            && let Ok(exe) = update::exe()
+            && !install::is_dev_target_exe(exe)
+        {
+            let _ = install::install_desktop(exe);
+        }
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
         ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));

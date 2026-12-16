@@ -217,7 +217,7 @@ pub enum UninstallOutcome {
     NeedsSystemPackageRemoval,
 }
 
-fn is_dev_target_exe(exe: &Path) -> bool {
+pub(crate) fn is_dev_target_exe(exe: &Path) -> bool {
     let mut prev = None;
     for comp in exe.components() {
         let s = comp.as_os_str().to_string_lossy();
@@ -481,23 +481,81 @@ pub fn cleanup_legacy_gnome_extension() {
     let _ = std::fs::remove_file(format!("/tmp/sdm-status-{user}.json"));
 }
 
-/// Launcher entry + icons (Linux only; other systems have no such thing for a bare binary).
-pub fn install_desktop(exe: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        desktop::install(exe)?;
-        cleanup_legacy_gnome_extension();
+#[cfg(windows)]
+mod desktop {
+    use super::{reg_add, reg_delete};
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+
+    const APP_PATHS_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\sdm.exe";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn shortcut_path() -> Option<PathBuf> {
+        dirs::data_dir().map(|d| d.join(r"Microsoft\Windows\Start Menu\Programs\SDM.lnk"))
     }
+
+    fn ps_quote(p: &Path) -> String {
+        p.to_string_lossy().replace('\'', "''")
+    }
+
+    pub fn install(exe: &Path) -> io::Result<()> {
+        let lnk = shortcut_path().ok_or_else(|| io::Error::other("Start Menu folder unavailable"))?;
+        if let Some(parent) = lnk.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dir = exe.parent().unwrap_or_else(|| Path::new(""));
+        let script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{}'); \
+             $s.TargetPath = '{}'; \
+             $s.WorkingDirectory = '{}'; \
+             $s.IconLocation = '{},0'; \
+             $s.Description = 'Smart Download Manager'; \
+             $s.Save()",
+            ps_quote(&lnk),
+            ps_quote(exe),
+            ps_quote(dir),
+            ps_quote(exe),
+        );
+        let st = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if !st.success() {
+            return Err(io::Error::other("could not create Start Menu shortcut"));
+        }
+        let exe_str = exe.to_string_lossy();
+        let dir_str = dir.to_string_lossy();
+        let _ = reg_add(APP_PATHS_KEY, None, "REG_SZ", &exe_str);
+        let _ = reg_add(APP_PATHS_KEY, Some("Path"), "REG_SZ", &dir_str);
+        Ok(())
+    }
+
+    pub fn uninstall() {
+        if let Some(lnk) = shortcut_path() {
+            let _ = std::fs::remove_file(lnk);
+        }
+        let _ = reg_delete(APP_PATHS_KEY);
+    }
+}
+
+/// Launcher entry + icons (desktop file/icons on Linux, Start Menu shortcut on Windows).
+pub fn install_desktop(exe: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::install(exe)?;
+    #[cfg(target_os = "linux")]
+    cleanup_legacy_gnome_extension();
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = exe;
     Ok(())
 }
 
 pub fn uninstall_desktop() {
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::uninstall();
     #[cfg(target_os = "linux")]
-    {
-        desktop::uninstall();
-        cleanup_legacy_gnome_extension();
-    }
+    cleanup_legacy_gnome_extension();
 }
 
 #[cfg(test)]
