@@ -596,6 +596,8 @@ struct Ctl {
     speeds: VecDeque<f32>,
     last_sample: Instant,
     pending_update: Option<update::UpdateInfo>,
+    applied_update_version: Option<String>,
+    pending_whats_new: Option<update::ReleaseApplied>,
     update_tracker: Option<update::UpdateTracker>,
     /// Start the (updated) executable again once the event loop has ended.
     restart: bool,
@@ -2055,12 +2057,37 @@ impl Ctl {
     }
 
     fn raise(&mut self) {
+        let was_background = self.background;
         self.background = false;
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
             present_slint_window(&ui);
         }
+        self.maybe_show_whats_new();
+        if was_background && self.cfg.ipc && update::should_check_background(&self.cfg.data_dir) {
+            self.run_auto_updates_if_open();
+        }
+    }
+
+    fn maybe_show_whats_new(&mut self) {
+        if self.background || self.uninstalling {
+            return;
+        }
+        let Some(note) = self.pending_whats_new.take() else { return };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_update_dialog_version(format!("v{}", note.version).into());
+            ui.set_update_dialog_changelog(note.changelog.into());
+            ui.set_update_dialog_open(true);
+        }
+    }
+
+    fn run_auto_updates_if_open(&mut self) {
+        if self.background || self.uninstalling || !self.cfg.ipc {
+            return;
+        }
+        self.check_update(true);
+        self.check_all_tools(true);
     }
 
     /// Register SDM's native-messaging host with installed Chromium browsers.
@@ -2238,6 +2265,9 @@ impl Ctl {
     }
 
     fn check_update(&mut self, silent: bool) {
+        if self.update_tracker.is_some() || (silent && (self.background || self.applied_update_version.is_some())) {
+            return;
+        }
         if !silent {
             self.set_update(UpdateState::Checking, "Checking GitHub releases…");
         }
@@ -2257,10 +2287,17 @@ impl Ctl {
         }
         match res {
             Ok(info) if info.is_newer => {
-                self.set_update(UpdateState::Available, &format!("Update v{} is available!", info.latest));
-                if !silent {
-                    self.toast(&format!("SDM v{} is available!", info.latest));
+                if self.applied_update_version.as_deref() == Some(info.latest.as_str()) {
+                    return;
                 }
+                if silent {
+                    if !self.background && update::check_permissions().is_ok() {
+                        self.start_apply_update(info, true);
+                    }
+                    return;
+                }
+                self.set_update(UpdateState::Available, &format!("Update v{} is available!", info.latest));
+                self.toast(&format!("SDM v{} is available!", info.latest));
                 self.pending_update = Some(info);
             }
             _ if silent => {}
@@ -2288,6 +2325,13 @@ impl Ctl {
             return;
         }
         let Some(info) = self.pending_update.clone() else { return self.check_update(false) };
+        self.start_apply_update(info, false);
+    }
+
+    fn start_apply_update(&mut self, info: update::UpdateInfo, silent: bool) {
+        if self.update_tracker.is_some() {
+            return;
+        }
         let progress = Arc::new(update::UpdateProgress::new());
         self.update_tracker = Some(update::UpdateTracker::new(info.latest.clone(), progress.clone()));
         if let Some(ui) = self.ui.upgrade() {
@@ -2297,8 +2341,11 @@ impl Ctl {
         self.update_progress_timer.start(TimerMode::Repeated, Duration::from_millis(200), || with_ctl(|c| c.sync_update_progress()));
 
         let client = self.client.clone();
+        let data_dir = self.cfg.data_dir.clone();
         self.rt.spawn(async move {
-            let res = update::apply_with_progress(&client, &info, &progress).await.map_err(|e| format!("{e:#}"));
+            let res = update::apply_with_progress_in(&client, &data_dir, &info, &progress)
+                .await
+                .map_err(|e| format!("{e:#}"));
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctl(move |c| {
                     c.update_progress_timer.stop();
@@ -2307,7 +2354,14 @@ impl Ctl {
                         ui.set_update_progress(if res.is_ok() { 1.0 } else { 0.0 });
                     }
                     match res {
-                        Ok(()) => c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest)),
+                        Ok(()) => {
+                            c.pending_update = None;
+                            c.applied_update_version = Some(info.latest.clone());
+                            c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest));
+                        }
+                        Err(_) if silent => {
+                            c.set_update(UpdateState::Idle, "");
+                        }
                         Err(e) => {
                             c.set_update(UpdateState::Failed, &e);
                             c.toast(&format!("Update failed: {e}"));
@@ -2422,6 +2476,13 @@ impl Ctl {
                 self.tools[idx].pending = Some(info);
             }
             Ok(info) if info.is_newer => {
+                if silent {
+                    if !self.background && info.installed {
+                        self.tools[idx].pending = Some(info);
+                        self.apply_tool_update_with_mode(idx, true);
+                    }
+                    return;
+                }
                 let ver = info.latest_version.clone();
                 self.tools[idx].state = ToolState::Available;
                 self.tools[idx].status = if tool == tools::Tool::YtDlp {
@@ -2430,9 +2491,7 @@ impl Ctl {
                     format!("v{ver} available")
                 };
                 self.tools[idx].pending = Some(info);
-                if !silent {
-                    self.toast(&format!("{} {ver} is available!", tool.display_name()));
-                }
+                self.toast(&format!("{} {ver} is available!", tool.display_name()));
             }
             Ok(info) => {
                 let meta = tools::ToolMeta { version: info.latest_version.clone(), sha256: info.sha256.clone() };
@@ -2461,6 +2520,10 @@ impl Ctl {
     }
 
     fn apply_tool_update(&mut self, idx: usize) {
+        self.apply_tool_update_with_mode(idx, false);
+    }
+
+    fn apply_tool_update_with_mode(&mut self, idx: usize, silent: bool) {
         let Some(entry) = self.tools.get_mut(idx) else { return };
         if entry.tracker.is_some() {
             return;
@@ -2495,11 +2558,11 @@ impl Ctl {
                     .await
                     .map(|i| i.latest_version),
             };
-            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_tool_applied(idx, res)));
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_tool_applied(idx, res, silent)));
         });
     }
 
-    fn on_tool_applied(&mut self, idx: usize, res: Result<String, String>) {
+    fn on_tool_applied(&mut self, idx: usize, res: Result<String, String>, silent: bool) {
         if self.uninstalling || idx >= self.tools.len() {
             return;
         }
@@ -2517,10 +2580,16 @@ impl Ctl {
                 self.tools[idx].status = tools::format_installed_label(Some(&meta), tool);
                 self.tools[idx].progress_val = 1.0;
                 self.tools[idx].pending = None;
-                self.toast(&format!("{} is ready", tool.display_name()));
+                if !silent {
+                    self.toast(&format!("{} is ready", tool.display_name()));
+                }
                 if tool == tools::Tool::YtDlp {
                     self.rt.spawn_blocking(ytdlp::refresh_extractors_now);
                 }
+            }
+            Err(_) if silent => {
+                let dir = self.tools_dir();
+                self.tools[idx] = ToolEntry::from_disk(tool, &dir);
             }
             Err(e) => {
                 self.tools[idx].state = ToolState::Failed;
@@ -2677,6 +2746,7 @@ impl App {
 
         let update_enabled = cfg.ipc;
         let check_updates = update_enabled && update::should_check_background(&cfg.data_dir);
+        let pending_whats_new = update::take_updated_release(&cfg.data_dir);
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
         ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));
@@ -2704,6 +2774,8 @@ impl App {
             speeds: VecDeque::new(),
             last_sample: Instant::now(),
             pending_update: None,
+            applied_update_version: None,
+            pending_whats_new,
             update_tracker: None,
             restart: false,
             win_size: (s.window_width, s.window_height),
@@ -2720,21 +2792,16 @@ impl App {
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
         ctl.borrow().refresh_stats();
         ctl.borrow().sync_tools_summary();
+        if ctl.borrow().pending_whats_new.is_some() {
+            Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.maybe_show_whats_new()));
+        }
         if check_updates {
-            Timer::single_shot(Duration::from_secs(4), || {
-                with_ctl(|c| {
-                    c.check_update(true);
-                    c.check_all_tools(true);
-                })
-            });
+            Timer::single_shot(Duration::from_secs(4), || with_ctl(|c| c.run_auto_updates_if_open()));
         }
         if update_enabled {
-            ctl.borrow().update_timer.start(TimerMode::Repeated, Duration::from_secs(6 * 3600), || {
-                with_ctl(|c| {
-                    c.check_update(true);
-                    c.check_all_tools(true);
-                })
-            });
+            ctl.borrow()
+                .update_timer
+                .start(TimerMode::Repeated, Duration::from_secs(6 * 3600), || with_ctl(|c| c.run_auto_updates_if_open()));
         }
 
         // ---- UI callbacks -------------------------------------------------------

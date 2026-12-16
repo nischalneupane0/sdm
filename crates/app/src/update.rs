@@ -22,7 +22,20 @@ pub struct UpdateInfo {
     pub is_newer: bool,
     pub url: String,
     pub sha256: String,
+    pub changelog: String,
 }
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ReleaseApplied {
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub changelog: String,
+}
+
+const UPDATED_RELEASE_FILE: &str = ".updated_release.json";
 
 /// The running executable, remembered from the first call: after an update has
 /// replaced the file, Linux reports `current_exe()` as "... (deleted)".
@@ -83,7 +96,7 @@ async fn check_from(client: &engine::Client, repo_base: &str, current: &str) -> 
         .map_err(|e| anyhow::anyhow!(e))?;
     let latest = tag.trim_start_matches('v').to_string();
     let is_newer = is_newer(&latest, current);
-    let (mut url, mut sha256) = (String::new(), String::new());
+    let (mut url, mut sha256, mut changelog) = (String::new(), String::new(), String::new());
     if is_newer {
         let name = asset_name().context("No builds for this platform")?;
         let base = repo_base.trim_end_matches('/');
@@ -99,8 +112,178 @@ async fn check_from(client: &engine::Client, repo_base: &str, current: &str) -> 
             }
         };
         url = format!("{base}/releases/download/{tag}/{name}");
+        changelog = fetch_release_notes(client, base, &tag).await;
     }
-    Ok(UpdateInfo { latest, is_newer, url, sha256 })
+    Ok(UpdateInfo { latest, is_newer, url, sha256, changelog })
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    let normalized = html
+        .replace("</li>", "\n")
+        .replace("</p>", "\n")
+        .replace("</h1>", "\n")
+        .replace("</h2>", "\n")
+        .replace("</h3>", "\n")
+        .replace("</h4>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<li>", "- ");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+}
+
+fn extract_markdown_body_from_html(html: &str) -> Option<String> {
+    let marker = "markdown-body";
+    let pos = html.find(marker)?;
+    let div_start = html[..pos].rfind("<div")?;
+    let body_start = html[div_start..].find('>')? + div_start + 1;
+    let mut depth = 1usize;
+    let mut i = body_start;
+    let bytes = html.as_bytes();
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'<' {
+            let rest = &html[i..];
+            if rest.starts_with("<div") && rest.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
+                depth += 1;
+            } else if rest.starts_with("</div") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(strip_html_to_text(&html[body_start..i]));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_markdown_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let after_mid = &after_open[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                out.push_str(&after_open[..mid]);
+                rest = &after_mid[close + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn clean_changelog(raw: &str) -> String {
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in raw.replace("\r\n", "\n").lines() {
+        let mut s = raw_line.trim().to_string();
+        if s.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        s = strip_markdown_links(&s)
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("full changelog:") {
+            continue;
+        }
+        while s.starts_with('#') {
+            s.remove(0);
+        }
+        s = s.trim().to_string();
+        if let Some(item) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = format!("• {}", item.trim());
+        }
+        if s.is_empty() {
+            continue;
+        }
+        prev_blank = false;
+        lines.push(s);
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let joined = lines.join("\n");
+    const MAX_LEN: usize = 4000;
+    if joined.len() <= MAX_LEN {
+        joined
+    } else {
+        let end = joined.char_indices().take_while(|(idx, _)| *idx < MAX_LEN).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        format!("{}…", joined[..end].trim_end())
+    }
+}
+
+async fn fetch_release_notes(client: &engine::Client, repo_base: &str, tag: &str) -> String {
+    let base = repo_base.trim_end_matches('/');
+    if let Some(owner_repo) = base.strip_prefix("https://github.com/").map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+        let api_url = format!("https://api.github.com/repos/{owner_repo}/releases/tags/{tag}");
+        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(8), client.get(&api_url).send()).await
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(body) = json.get("body").and_then(|v| v.as_str())
+        {
+            return clean_changelog(body);
+        }
+    }
+    let html_url = format!("{base}/releases/tag/{tag}");
+    if let Ok((html, _)) = crate::tools::fetch_text_with_modified(client, &html_url).await
+        && let Some(body) = extract_markdown_body_from_html(&html)
+    {
+        return clean_changelog(&body);
+    }
+    String::new()
+}
+
+pub fn record_updated_release(data_dir: &Path, from: &str, version: &str, changelog: &str) {
+    let payload = ReleaseApplied {
+        from: from.to_string(),
+        version: version.to_string(),
+        changelog: changelog.to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let _ = crate::store::write_atomic(&data_dir.join(UPDATED_RELEASE_FILE), &bytes, false);
+    }
+}
+
+/// Consume the post-update marker if the currently running binary matches the applied version.
+pub fn take_updated_release(data_dir: &Path) -> Option<ReleaseApplied> {
+    let path = data_dir.join(UPDATED_RELEASE_FILE);
+    let raw = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let info: ReleaseApplied = serde_json::from_slice(&raw).ok()?;
+    (version(&info.version) == version(CURRENT)).then_some(info)
 }
 
 pub(crate) fn sha256_of(path: &Path) -> Result<String> {
@@ -302,6 +485,16 @@ pub async fn apply(client: &engine::Client, info: &UpdateInfo) -> Result<()> {
 
 /// Download, verify, and apply an update while publishing live progress into `progress`.
 pub async fn apply_with_progress(client: &engine::Client, info: &UpdateInfo, progress: &UpdateProgress) -> Result<()> {
+    apply_with_progress_in(client, &crate::ipc::data_dir(), info, progress).await
+}
+
+/// Download, verify, and apply an update, recording `.updated_release.json` under `data_dir`.
+pub async fn apply_with_progress_in(
+    client: &engine::Client,
+    data_dir: &Path,
+    info: &UpdateInfo,
+    progress: &UpdateProgress,
+) -> Result<()> {
     check_permissions()?;
     let exe = exe()?;
     // Same folder as the executable, so the final swap is a rename on one filesystem.
@@ -312,6 +505,9 @@ pub async fn apply_with_progress(client: &engine::Client, info: &UpdateInfo, pro
         Ok(engine::Outcome::Done(file)) => {
             let swapped = verify_and_swap(&file, &info.sha256, Some(progress));
             let _ = std::fs::remove_file(file);
+            if swapped.is_ok() {
+                record_updated_release(data_dir, CURRENT, &info.latest, &info.changelog);
+            }
             swapped
         }
         Ok(engine::Outcome::Paused) => Err(anyhow::anyhow!("cancelled")),
@@ -515,7 +711,12 @@ mod tests {
                                 .await;
                         }
                         "/releases/tag/v9.9.9" => {
-                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            let body = r#"<html><body><div class="markdown-body"><h2>What's Changed</h2><ul><li>Silent auto-update</li><li>Fix ultrawide labels</li></ul><p><strong>Full Changelog</strong>: <a href="https://example.com">v1.0.0...v9.9.9</a></p></div></body></html>"#;
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = sock.write_all(body.as_bytes()).await;
+                            }
                         }
                         "/releases/download/v9.9.9/SHA256SUMS" => {
                             let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums.len());
@@ -539,10 +740,36 @@ mod tests {
         assert_eq!(info.latest, "9.9.9");
         assert_eq!(info.sha256, expected_hash);
         assert_eq!(info.url, format!("{base}/releases/download/v9.9.9/{asset}"));
+        assert_eq!(info.changelog, "What's Changed\n• Silent auto-update\n• Fix ultrawide labels");
 
         let up_to_date = check_from(&client, &base, "9.9.9").await.unwrap();
         assert!(!up_to_date.is_newer);
 
         srv.abort();
+    }
+
+    #[test]
+    fn changelog_cleaning_and_restart_marker_round_trip() {
+        assert_eq!(
+            clean_changelog("**Full Changelog**: https://github.com/a/b/compare/v1...v2"),
+            ""
+        );
+        assert_eq!(
+            clean_changelog("## Highlights\n* [Feature](https://x) added\n\n**Full Changelog**: https://x"),
+            "Highlights\n• Feature added"
+        );
+
+        let dir = std::env::temp_dir().join(format!("sdm-rel-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        record_updated_release(&dir, "1.0.0", CURRENT, "What's New\n• Item 1");
+        let got = take_updated_release(&dir).expect("marker matches current");
+        assert_eq!(got.version, CURRENT);
+        assert_eq!(got.changelog, "What's New\n• Item 1");
+        assert!(take_updated_release(&dir).is_none());
+
+        record_updated_release(&dir, "1.0.0", "99.99.99", "Future notes");
+        assert!(take_updated_release(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

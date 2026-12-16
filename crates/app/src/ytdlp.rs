@@ -966,6 +966,49 @@ fn pick_best_audio<'a>(audios: &[&'a FormatInfo], want_mp4: bool) -> Option<&'a 
         })
 }
 
+fn parse_note_tier(note: &str) -> Option<u32> {
+    for tok in note.split(|c: char| c.is_whitespace() || c == ',') {
+        let digit_len = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len < 3 {
+            continue;
+        }
+        let rest = &tok[digit_len..];
+        let Some(after_p) = rest.strip_prefix(['p', 'P']) else {
+            continue;
+        };
+        let valid_suffix = after_p.is_empty()
+            || !after_p.as_bytes()[0].is_ascii_alphanumeric()
+            || after_p.bytes().all(|b| b.is_ascii_digit());
+        if !valid_suffix {
+            continue;
+        }
+        if let Ok(tier) = tok[..digit_len].parse::<u32>()
+            && (144..=8640).contains(&tier)
+        {
+            return Some(tier);
+        }
+    }
+    None
+}
+
+fn quality_tier(v: &FormatInfo) -> u32 {
+    if let Some(tier) = v.format_note.as_deref().and_then(parse_note_tier) {
+        return tier;
+    }
+    match (v.width.unwrap_or(0), v.height.unwrap_or(0)) {
+        (w, h) if w > 0 && h > 0 && h > w => w,
+        (w, h) if w > 0 && h > 0 && w * 9 > h * 16 => (w * 9 + 8) / 16,
+        (_, h) => h,
+    }
+}
+
+fn quality_res_tag(v: &FormatInfo) -> String {
+    match quality_tier(v) {
+        t if t > 0 => format!("{t}p"),
+        _ => v.format_note.clone().unwrap_or_else(|| "Video".into()),
+    }
+}
+
 fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQualityEntry> {
     let title = extract.title.clone().unwrap_or_else(|| engine::name_from_url(url));
     let raw_arc = Arc::new(raw_json.to_vec());
@@ -1051,12 +1094,13 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
     let mut deduped: Vec<&FormatInfo> = best_by_bucket.into_values().collect();
     deduped.sort_by(|a, b| {
         let display_rank = |f: &FormatInfo| {
+            let tier = quality_tier(f);
             let h = f.height.unwrap_or(0);
             let prem = usize::from(is_premium(f));
             let high_fps = usize::from(f.fps.map(|v| v.round() as u32).unwrap_or(0) >= 48);
             let br = f.tbr.unwrap_or(0.0).round() as u64;
             let sz = f.filesize.unwrap_or(0);
-            (h, prem, high_fps, br, sz)
+            (tier, h, prem, high_fps, br, sz)
         };
         display_rank(b).cmp(&display_rank(a))
     });
@@ -1082,7 +1126,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         let want_mp4_audio = v.ext.as_deref() == Some("mp4") && (is_mp4_codec(v.vcodec.as_deref()) || vcodec == "H.264") && !is_hls;
         let pair_audio = (!muxed).then(|| pick_best_audio(&audios, want_mp4_audio)).flatten();
 
-        let res_tag = if h > 0 { format!("{h}p") } else { v.format_note.clone().unwrap_or_else(|| "Video".into()) };
+        let res_tag = quality_res_tag(v);
         let mut label_parts = vec![res_tag];
         if prem {
             label_parts.push("Premium".into());
@@ -6678,6 +6722,32 @@ exit 1
         assert_eq!(exprs, vec!["616+140", "137+140", "248+140", "160+140", "140"]);
         assert_eq!(info.qualities[0].label, "1080p · Premium");
         assert_eq!(info.qualities[4].label, "Audio only · AAC");
+    }
+
+    #[test]
+    fn non_16_9_videos_use_standard_quality_tier_labels() {
+        let json = r#"{
+            "id": "uw",
+            "title": "Ultrawide & Portrait",
+            "webpage_url": "https://www.youtube.com/watch?v=uw",
+            "extractor_key": "YouTube",
+            "duration": 489,
+            "formats": [
+                {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 128, "filesize": 7800000, "protocol": "https", "url": "https://example.com/251.webm"},
+                {"format_id": "313", "ext": "webm", "vcodec": "vp09.00.50.08", "acodec": "none", "width": 3840, "height": 1920, "fps": 30, "tbr": 7743, "filesize": 473000000, "format_note": "2160p", "protocol": "https", "url": "https://example.com/313.webm"},
+                {"format_id": "620", "ext": "mp4", "vcodec": "vp09.00.50.08", "acodec": "none", "width": 2560, "height": 1280, "fps": 30, "tbr": 7048, "protocol": "m3u8_native", "url": "https://example.com/620.m3u8"},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 960, "fps": 30, "tbr": 1955, "filesize": 119000000, "format_note": "1080p60", "protocol": "https", "url": "https://example.com/137.mp4"},
+                {"format_id": "short", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 720, "height": 1280, "fps": 30, "tbr": 1200, "protocol": "https", "url": "https://example.com/short.mp4"}
+            ]
+        }"#;
+        let info = parse_inspection("https://www.youtube.com/watch?v=uw", json.as_bytes()).unwrap();
+        let labels: Vec<&str> = info.qualities.iter().map(|q| q.label.as_str()).collect();
+        let details: Vec<&str> = info.qualities.iter().map(|q| q.detail.as_str()).collect();
+        assert_eq!(labels, vec!["2160p · VP9", "1440p · VP9", "1080p · H.264", "720p · H.264", "Audio only · Opus"]);
+        assert!(details[0].starts_with("3840×1920"));
+        assert!(details[1].starts_with("2560×1280"));
+        assert!(details[2].starts_with("1920×960"));
+        assert!(details[3].starts_with("720×1280"));
     }
 
     #[cfg(unix)]

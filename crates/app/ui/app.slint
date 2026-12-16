@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, UpdatedDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
 export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState }
@@ -128,6 +128,9 @@ export component MainWindow inherits Window {
     in property <UpdateState> update-state;
     in property <float> update-progress: 0;
     in property <string> update-badge: "Updating…";
+    in-out property <bool> update-dialog-open: false;
+    in property <string> update-dialog-version;
+    in property <string> update-dialog-changelog;
 
     callback add-quick(string);
     callback add-advanced(string, int) -> bool;
@@ -188,7 +191,6 @@ export component MainWindow inherits Window {
 
     property <[string]> titles: ["All Downloads", "Active", "Completed", "Paused", "Preferences", "Browser Extension"];
     property <[string]> empty-titles: ["No Downloads", "Nothing Active", "Nothing Completed", "Nothing Paused"];
-    property <bool> any-update-available: root.update-state == UpdateState.available || root.update-state == UpdateState.updated || root.tools-any-available;
 
     public function show-toast(msg: string) {
         toast.message = msg;
@@ -255,6 +257,7 @@ export component MainWindow inherits Window {
                     root.dialog-open = false;
                     root.delete-dialog-open = false;
                     root.uninstall-dialog-open = false;
+                    root.update-dialog-open = false;
                     root.cancel-video-dialog();
                     return accept;
                 }
@@ -331,16 +334,6 @@ export component MainWindow inherits Window {
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
                             close => { root.close-window(); }
-                            if root.any-update-available : VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: @image-url("icons/download.svg");
-                                    tint: Theme.accent;
-                                    hover-tint: Theme.accent-text;
-                                    tip: "Updates Available";
-                                    clicked => { root.page = 4; }
-                                }
-                            }
                             VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/folder.svg"); tip: "Open Download Folder"; clicked => { root.open-download-folder(); } } }
                             MenuButton {
                                 icon: @image-url("icons/more.svg");
@@ -547,6 +540,14 @@ export component MainWindow inherits Window {
             root.delete-dialog-open = false;
             root.confirm-remove(del);
         }
+    }
+
+    UpdatedDialog {
+        x: 0; y: 0; width: root.width; height: root.height;
+        open <=> root.update-dialog-open;
+        version: root.update-dialog-version;
+        changelog: root.update-dialog-changelog;
+        close => { root.update-dialog-open = false; }
     }
 
     toast := Toast {

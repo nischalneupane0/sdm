@@ -238,5 +238,60 @@ fn full_flow() {
         ui2.show().unwrap();
         pump_for(100);
         assert!(!ui2.get_tools_dialog_open(), "dismissed setup dialog must not reopen on next start");
+        drop(_app2);
+        ui2.hide().unwrap();
+        pump_for(300);
+    }
+
+    // ---------------- post-restart update dialog -----------------------------
+    {
+        let upd_data = tmp("app-updated-dialog");
+        std::fs::create_dir_all(&upd_data).unwrap();
+        sdm_app::update::record_updated_release(
+            &upd_data,
+            "2.0.0",
+            sdm_app::update::CURRENT,
+            "Highlights\n• Silent auto-update",
+        );
+
+        // Background launch defers showing the changelog dialog until the main window opens.
+        {
+            let ui = MainWindow::new().unwrap();
+            let app = App::install(&ui, Config { data_dir: upd_data.to_path_buf(), ipc: false }).unwrap();
+            app.set_background(true);
+            pump_for(100);
+            assert!(!ui.get_update_dialog_open());
+            drop(app);
+            pump_for(200);
+        }
+
+        // Normal launch displays "Updated to vX.Y.Z" and changelog once, then clears the marker.
+        sdm_app::update::record_updated_release(
+            &upd_data,
+            "2.0.0",
+            sdm_app::update::CURRENT,
+            "Highlights\n• Silent auto-update",
+        );
+        {
+            let ui = MainWindow::new().unwrap();
+            let app = App::install(&ui, Config { data_dir: upd_data.to_path_buf(), ipc: false }).unwrap();
+            ui.show().unwrap();
+            pump_for(100);
+            assert!(ui.get_update_dialog_open());
+            assert_eq!(ui.get_update_dialog_version().as_str(), format!("v{}", sdm_app::update::CURRENT));
+            assert_eq!(ui.get_update_dialog_changelog().as_str(), "Highlights\n• Silent auto-update");
+            drop(app);
+            ui.hide().unwrap();
+            pump_for(200);
+        }
+
+        // Second start should not show the dialog again.
+        {
+            let ui = MainWindow::new().unwrap();
+            let _app = App::install(&ui, Config { data_dir: upd_data.to_path_buf(), ipc: false }).unwrap();
+            ui.show().unwrap();
+            pump_for(100);
+            assert!(!ui.get_update_dialog_open());
+        }
     }
 }
