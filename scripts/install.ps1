@@ -9,7 +9,7 @@
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $repo = 'rohityadav-sas/sdm'
+    $repo = 'nischalneupane0/sdm'
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\sdm'
     $exe = Join-Path $dir 'sdm.exe'
     $asset = 'sdm-windows-x86_64.exe'
