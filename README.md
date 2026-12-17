@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/ins
 ### Quick Install (Windows PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/nischalneupane0/sdm/main/scripts/install.ps1 | iex
 ```
 
 | Platform | Default Install Path |
