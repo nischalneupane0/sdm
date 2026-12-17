@@ -2630,21 +2630,10 @@ async fn send_get_with_ipv4_fallback(
     timeout: Duration,
     extra_headers: &[(&str, &str)],
 ) -> Option<engine::HttpResponse> {
-    let v4 = (!is_ipv6_literal_url(url)).then(ipv4_client).flatten();
-    if let Some(v4_client) = v4
-        && prefer_ipv4_for_ytdlp(url).await
-    {
-        return send_get_once(v4_client, url, timeout, extra_headers).await;
-    }
-    let first_timeout = if v4.is_some() {
-        timeout.min(Duration::from_secs(5))
-    } else {
-        timeout
-    };
-    if let Some(resp) = send_get_once(client, url, first_timeout, extra_headers).await {
+    if let Some(resp) = send_get_once(client, url, timeout, extra_headers).await {
         return Some(resp);
     }
-    let v4_client = v4?;
+    let v4_client = (!is_ipv6_literal_url(url)).then(ipv4_client).flatten()?;
     send_get_once(v4_client, url, timeout, extra_headers).await
 }
 
@@ -2812,7 +2801,7 @@ async fn fetch_thumbnail_inner(
     max_h: u32,
     encode_for_embed: bool,
 ) -> Option<ThumbData> {
-    let resp = send_get_with_ipv4_fallback(client, url, Duration::from_secs(10), &[]).await?;
+    let resp = send_get_with_ipv4_fallback(client, url, Duration::from_secs(15), &[]).await?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2958,7 +2947,10 @@ fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<temp
 /// so the first link inspection does not wait on dual-stack detection.
 pub fn prewarm_network_hints(rt: &tokio::runtime::Handle) {
     rt.spawn(async {
-        let _ = prefer_ipv4_for_ytdlp("https://www.youtube.com").await;
+        tokio::join!(
+            prefer_ipv4_for_ytdlp("https://www.youtube.com"),
+            engine::prewarm_host("i.ytimg.com"),
+        );
     });
 }
 

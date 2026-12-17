@@ -20,12 +20,158 @@ pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCo
 pub use state::{discard, saved_progress};
 pub use tokio_util::sync::CancellationToken;
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Happy-Eyeballs-v2 DNS resolver that races TCP connects across all returned
+/// IPs (interleaving IPv4 and IPv6) and caches the winning IP per host.
+///
+/// Standard `reqwest` only tries the first IPv6 + IPv4 pair before timing out,
+/// which fails when multi-IP CDNs (like `i.ytimg.com` with 16 IPs) put a slow
+/// or blackholed IP first.
+struct FastDnsResolver {
+    cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+}
+
+impl FastDnsResolver {
+    fn shared() -> Arc<Self> {
+        static INST: OnceLock<Arc<FastDnsResolver>> = OnceLock::new();
+        INST.get_or_init(|| Arc::new(Self { cache: Mutex::new(HashMap::new()) })).clone()
+    }
+}
+
+fn interleave_ips(addrs: impl Iterator<Item = SocketAddr>) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for a in addrs {
+        match a.ip() {
+            ip @ IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
+            ip @ IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let n = v4.len().max(v6.len());
+    for i in 0..n {
+        if let Some(&ip) = v4.get(i) {
+            out.push(ip);
+        }
+        if let Some(&ip) = v6.get(i) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+async fn race_ips_443(ips: &[IpAddr], budget: Duration) -> Option<IpAddr> {
+    if ips.is_empty() {
+        return None;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for &ip in ips.iter().take(16) {
+        set.spawn(async move {
+            tokio::net::TcpStream::connect(SocketAddr::new(ip, 443)).await.ok().map(|_| ip)
+        });
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        tokio::select! {
+            biased;
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(Some(ip))) => return Some(ip),
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return None,
+        }
+    }
+}
+
+async fn race_connect_443(ips: &[IpAddr]) -> Option<IpAddr> {
+    let v4: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+    let v6: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv6()).collect();
+    if !v4.is_empty()
+        && let Some(winner) = race_ips_443(&v4, Duration::from_secs(2)).await
+    {
+        return Some(winner);
+    }
+    if !v6.is_empty() {
+        return race_ips_443(&v6, Duration::from_secs(2)).await;
+    }
+    None
+}
+
+impl reqwest::dns::Resolve for FastDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let this = Self::shared();
+        Box::pin(async move {
+            if host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok() {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Ok(iter);
+            }
+            if let Ok(guard) = this.cache.lock()
+                && let Some((ips, at)) = guard.get(&host)
+                && at.elapsed() < Duration::from_secs(300)
+            {
+                let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 0)).collect();
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Ok(iter);
+            }
+            let raw = tokio::net::lookup_host((host.as_str(), 443)).await?;
+            let mut ips = interleave_ips(raw);
+            if ips.len() > 1
+                && let Some(winner) = race_connect_443(&ips).await
+            {
+                ips.retain(|&ip| ip != winner);
+                ips.insert(0, winner);
+                if let Ok(mut guard) = this.cache.lock() {
+                    if guard.len() >= 64 {
+                        guard.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(300));
+                    }
+                    guard.insert(host, (ips.clone(), Instant::now()));
+                }
+            }
+            let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Pre-warm the Happy-Eyeballs-v2 DNS cache for `host` (e.g. `i.ytimg.com`) so
+/// the first thumbnail or preview request connects immediately to a working IP.
+pub async fn prewarm_host(host: &str) {
+    let this = FastDnsResolver::shared();
+    if let Ok(guard) = this.cache.lock()
+        && guard.get(host).is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(300))
+    {
+        return;
+    }
+    let Ok(raw) = tokio::net::lookup_host((host, 443)).await else { return };
+    let mut ips = interleave_ips(raw);
+    if ips.len() > 1
+        && let Some(winner) = race_connect_443(&ips).await
+    {
+        ips.retain(|&ip| ip != winner);
+        ips.insert(0, winner);
+        if let Ok(mut guard) = this.cache.lock() {
+            if guard.len() >= 64 {
+                guard.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(300));
+            }
+            guard.insert(host.to_string(), (ips, Instant::now()));
+        }
+    }
+}
 
 /// HTTP/1.1 only on purpose: HTTP/2 multiplexes everything over one TCP
 /// connection, which defeats multi-connection downloading.
@@ -33,6 +179,7 @@ pub fn client() -> reqwest::Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .http1_only()
+        .dns_resolver(FastDnsResolver::shared())
         .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(15))
@@ -46,7 +193,8 @@ pub fn client_ipv4() -> reqwest::Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .http1_only()
-        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .dns_resolver(FastDnsResolver::shared())
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(15))
@@ -60,6 +208,7 @@ pub fn no_redirect_client() -> reqwest::Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(FastDnsResolver::shared())
         .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(15))
