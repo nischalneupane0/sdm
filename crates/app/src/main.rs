@@ -1,3 +1,6 @@
+// Browser capture and desktop launches must not allocate a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use sdm_app::ipc::{self, Message, Request, Source};
 use sdm_app::{App, Config, MainWindow, format, host, install, update};
 use slint::ComponentHandle;
@@ -20,6 +23,12 @@ fn main() {
     if host::is_host_invocation(&args) {
         return host::run();
     }
+    // Only CLI helpers attach to an existing terminal. In particular, leave the
+    // browser's inherited stdin/stdout pipes untouched for native messaging.
+    #[cfg(windows)]
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help" | "-V" | "-v" | "--version" | "-U" | "--update" | "--install")) {
+        attach_parent_console();
+    }
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "-v" | "--version") => println!("sdm {}", ipc::VERSION),
@@ -40,6 +49,17 @@ fn main() {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: ATTACH_PARENT_PROCESS is a documented sentinel and requires no
+    // pointers. Failure simply means there is no parent console to attach to.
+    unsafe { AttachConsole(u32::MAX) };
 }
 
 fn install_cli() -> i32 {

@@ -2610,7 +2610,7 @@ fn apply_ytdlp_common(
     cookies: &str,
     force_ipv4: bool,
 ) -> YtdlpRunGuard {
-    set_process_group(cmd);
+    configure_helper_process(cmd);
     let tmp_dir = prepare_ytdlp_tmp_dir(ytdlp);
     if let Some(ref d) = tmp_dir {
         cmd.env("TMPDIR", d).env("TEMP", d).env("TMP", d);
@@ -2641,11 +2641,33 @@ fn apply_ytdlp_common(
     YtdlpRunGuard { _cookie: cookie_guard, tmp_dir }
 }
 
-fn set_process_group(cmd: &mut Command) {
+fn configure_helper_process(cmd: &mut Command) {
     #[cfg(unix)]
     cmd.process_group(0);
-    #[cfg(not(unix))]
+    // Piping output does not prevent Windows from allocating a console for
+    // yt-dlp or ffmpeg when the GUI starts them.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(not(any(unix, windows)))]
     let _ = cmd;
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn download_helper_does_not_allocate_console() {
+    let mut cmd = Command::new("powershell.exe");
+    configure_helper_process(&mut cmd);
+    let output = cmd
+        .args([
+            "-NoProfile", "-NonInteractive", "-Command",
+            "Add-Type 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); }'; [ConsoleProbe]::GetConsoleWindow().ToInt64()",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0", "download helpers must have no console");
 }
 
 struct ProcessGroupGuard(Option<u32>);
@@ -3296,7 +3318,7 @@ async fn mux_and_embed(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    set_process_group(&mut cmd);
+    configure_helper_process(&mut cmd);
 
     let child = cmd.spawn().map_err(|e| Error::External(format!("failed to run ffmpeg: {e}")))?;
     let mut group_guard = ProcessGroupGuard(child.id());

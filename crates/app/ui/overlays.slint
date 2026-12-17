@@ -148,6 +148,7 @@ export component Toast inherits Rectangle {
 
 /// Body of the rich yt-dlp inspector dialog, shared between the in-app overlay and standalone dialog window.
 export component VideoDialogPanel inherits Rectangle {
+    in property <bool> window-controls: false;
     in-out property <string> url;
     in property <bool> loading: false;
     in property <string> status-text;
@@ -174,6 +175,7 @@ export component VideoDialogPanel inherits Rectangle {
     callback set-all-subtitles(bool);
     callback submit();
     callback begin-drag();
+    callback minimize();
 
     background: Theme.window;
 
@@ -193,9 +195,6 @@ export component VideoDialogPanel inherits Rectangle {
 
             Rectangle {
                 height: 34px;
-                TouchArea {
-                    moved => { if (self.pressed) { root.begin-drag(); } }
-                }
                 HorizontalLayout {
                     spacing: 8px;
                     if root.extractor != "" : Rectangle {
@@ -208,7 +207,23 @@ export component VideoDialogPanel inherits Rectangle {
                     }
                     if root.extractor == "" : Rectangle { width: 34px; }
                     Text { text: "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.window-controls : IconButton {
+                        icon: @image-url("icons/minimize.svg");
+                        tip: "Minimize";
+                        clicked => { root.minimize(); }
+                    }
                     IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                }
+                // Keep the drag region above the title/badge, but outside the
+                // two window buttons. Native dragging starts on mouse-down.
+                if root.window-controls : TouchArea {
+                    width: parent.width - 84px;
+                    height: parent.height;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            root.begin-drag();
+                        }
+                    }
                 }
             }
 

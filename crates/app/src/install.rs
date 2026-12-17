@@ -5,6 +5,11 @@
 use serde_json::json;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const HOST_NAME: &str = "com.sdm.host";
 /// Fixed ID(s) of the Chromium extension (unpacked local ID + published Chrome Web Store ID).
@@ -149,6 +154,7 @@ const WIN_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion
 #[cfg(windows)]
 fn reg_add(key: &str, name: Option<&str>, kind: &str, val: &str) -> io::Result<()> {
     let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(["add", key]);
     match name {
         Some(n) => {
@@ -164,7 +170,7 @@ fn reg_add(key: &str, name: Option<&str>, kind: &str, val: &str) -> io::Result<(
 
 #[cfg(windows)]
 fn reg_delete(key: &str) -> bool {
-    std::process::Command::new("reg").args(["delete", key, "/f"]).status().is_ok_and(|s| s.success())
+    std::process::Command::new("reg").creation_flags(CREATE_NO_WINDOW).args(["delete", key, "/f"]).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(windows)]
@@ -208,6 +214,7 @@ fn remove_from_user_path(dir: &Path) {
     );
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .status();
 }
 
@@ -483,13 +490,12 @@ pub fn cleanup_legacy_gnome_extension() {
 
 #[cfg(windows)]
 mod desktop {
-    use super::{reg_add, reg_delete};
+    use super::{CREATE_NO_WINDOW, reg_add, reg_delete, write_if_changed};
     use std::io;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
 
     const APP_PATHS_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\sdm.exe";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn shortcut_path() -> Option<PathBuf> {
         dirs::data_dir().map(|d| d.join(r"Microsoft\Windows\Start Menu\Programs\SDM.lnk"))
@@ -505,6 +511,8 @@ mod desktop {
             std::fs::create_dir_all(parent)?;
         }
         let dir = exe.parent().unwrap_or_else(|| Path::new(""));
+        let icon = crate::ipc::data_dir().join("sdm.ico");
+        write_if_changed(&icon, include_bytes!("../../../packaging/icons/sdm.ico"))?;
         let script = format!(
             "$ws = New-Object -ComObject WScript.Shell; \
              $s = $ws.CreateShortcut('{}'); \
@@ -516,7 +524,7 @@ mod desktop {
             ps_quote(&lnk),
             ps_quote(exe),
             ps_quote(dir),
-            ps_quote(exe),
+            ps_quote(&icon),
         );
         let st = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])

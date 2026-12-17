@@ -1286,6 +1286,14 @@ impl Ctl {
         vw.on_cancel_video_dialog(|| with_ctl(|c| c.cancel_video_dialog()));
         {
             let w = vw.as_weak();
+            vw.on_minimize(move || {
+                if let Some(vw) = w.upgrade() {
+                    vw.window().set_minimized(true);
+                }
+            });
+        }
+        {
+            let w = vw.as_weak();
             vw.on_begin_drag(move || {
                 if let Some(vw) = w.upgrade() {
                     vw.window().with_winit_window(|win| drop(win.drag_window()));

@@ -623,6 +623,7 @@ export component VideoDialogWindow inherits Window {
     callback set-all-video-subtitles(bool);
     callback submit-video-dialog();
     callback cancel-video-dialog();
+    callback minimize();
     callback begin-drag();
     callback begin-resize(ResizeDir);
 
@@ -636,6 +637,7 @@ export component VideoDialogWindow inherits Window {
         clip: true;
 
         VideoDialogPanel {
+            window-controls: true;
             width: 100%;
             height: 100%;
             background: transparent;
@@ -664,6 +666,7 @@ export component VideoDialogWindow inherits Window {
             set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
             submit => { root.submit-video-dialog(); }
             begin-drag => { root.begin-drag(); }
+            minimize => { root.minimize(); }
         }
 
         if root.custom-frame : Rectangle {
