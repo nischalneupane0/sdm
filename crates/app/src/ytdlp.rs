@@ -879,6 +879,7 @@ pub struct PlaylistEntry {
     pub url: String,
     pub duration: String,
     pub uploader: String,
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1514,6 +1515,38 @@ fn pick_thumbnail(direct: Option<&str>, list: Option<&[ThumbnailEntry]>) -> Opti
         .map(|(_, u)| u.to_string())
 }
 
+fn pick_playlist_row_thumbnail(direct: Option<&str>, list: Option<&[ThumbnailEntry]>, entry_url: &str) -> Option<String> {
+    if let Some(items) = list {
+        // Prefer a compact thumbnail (~120..=480px wide) so 50+ playlist rows load fast.
+        let mut best_compact: Option<(u32, &str)> = None;
+        let mut largest_any: Option<(u64, &str)> = None;
+        for t in items {
+            let Some(u) = t.url.as_deref().map(str::trim).filter(|s| s.starts_with("http://") || s.starts_with("https://")) else {
+                continue;
+            };
+            let w = t.width.unwrap_or(0);
+            let h = t.height.unwrap_or(0);
+            if w >= 120 && best_compact.is_none_or(|(bw, _)| w < bw) {
+                best_compact = Some((w, u));
+            }
+            let area = u64::from(w) * u64::from(h);
+            if largest_any.is_none_or(|(ba, _)| area >= ba) {
+                largest_any = Some((area, u));
+            }
+        }
+        if let Some((_, u)) = best_compact {
+            return Some(u.to_string());
+        }
+        if let Some((_, u)) = largest_any {
+            return Some(u.to_string());
+        }
+    }
+    if let Some(u) = direct.map(str::trim).filter(|s| s.starts_with("http://") || s.starts_with("https://")) {
+        return Some(u.to_string());
+    }
+    youtube_id(entry_url).map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+}
+
 fn is_unavailable_entry_title(title: &str) -> bool {
     let low = title.trim().to_ascii_lowercase();
     matches!(low.as_str(), "[private video]" | "[deleted video]" | "[unavailable video]")
@@ -1570,8 +1603,9 @@ fn collect_playlist_entries(
         let Some(entry_url) = resolve_flat_entry_url(item, parent_extractor, parent_url) else {
             continue;
         };
+        let entry_thumb = pick_playlist_row_thumbnail(item.thumbnail.as_deref(), item.thumbnails.as_deref(), &entry_url);
         if first_thumb.is_none() {
-            *first_thumb = pick_thumbnail(item.thumbnail.as_deref(), item.thumbnails.as_deref());
+            *first_thumb = pick_thumbnail(item.thumbnail.as_deref(), item.thumbnails.as_deref()).or_else(|| entry_thumb.clone());
         }
         if let Some(d) = item.duration.filter(|&d| d > 0.0 && d.is_finite()) {
             *total_dur += d;
@@ -1600,6 +1634,7 @@ fn collect_playlist_entries(
             url: entry_url,
             duration,
             uploader,
+            thumbnail_url: entry_thumb,
         });
     }
 }
@@ -2756,16 +2791,27 @@ pub async fn quick_preview(client: &Client, url: &str, cancel: &CancellationToke
 
 /// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
 pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
-    fetch_thumbnail_inner(client, url, true).await
+    fetch_thumbnail_inner(client, url, 384, 216, true).await
 }
 
 /// Fast UI-only thumbnail fetch: skips full-resolution PNG re-encoding for WebP/other
 /// formats and uses fast triangle resampling since only preview pixels are displayed.
 pub async fn fetch_preview_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
-    fetch_thumbnail_inner(client, url, false).await
+    fetch_thumbnail_inner(client, url, 384, 216, false).await
 }
 
-async fn fetch_thumbnail_inner(client: &Client, url: &str, encode_for_embed: bool) -> Option<ThumbData> {
+/// Compact UI-only thumbnail fetch for playlist rows (128x72 max).
+pub async fn fetch_small_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
+    fetch_thumbnail_inner(client, url, 128, 72, false).await
+}
+
+async fn fetch_thumbnail_inner(
+    client: &Client,
+    url: &str,
+    max_w: u32,
+    max_h: u32,
+    encode_for_embed: bool,
+) -> Option<ThumbData> {
     let resp = send_get_with_ipv4_fallback(client, url, Duration::from_secs(10), &[]).await?;
     if !resp.status().is_success() {
         return None;
@@ -2789,8 +2835,8 @@ async fn fetch_thumbnail_inner(client: &Client, url: &str, encode_for_embed: boo
         } else {
             (Vec::new(), "image/png")
         };
-        let resized = if img.width() > 384 || img.height() > 216 {
-            img.resize(384, 216, image::imageops::FilterType::Triangle)
+        let resized = if img.width() > max_w || img.height() > max_h {
+            img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
         } else {
             img
         };

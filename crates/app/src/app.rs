@@ -533,6 +533,7 @@ struct CachedInspection {
     want_playlist: bool,
     info: ytdlp::VideoInspection,
     thumb: Option<Arc<ytdlp::ThumbData>>,
+    playlist_thumbs: Vec<Option<Arc<ytdlp::ThumbData>>>,
     at: Instant,
 }
 
@@ -1497,13 +1498,18 @@ impl Ctl {
                 .iter()
                 .rev()
                 .find(|e| e.want_playlist == want_playlist && e.key == cache_key && e.at.elapsed() < ttl)
-                .map(|e| (e.info.clone(), e.thumb.clone()))
+                .map(|e| (e.info.clone(), e.thumb.clone(), e.playlist_thumbs.clone()))
             {
-                let (cached_info, cached_thumb) = hit;
+                let (cached_info, cached_thumb, cached_pthumbs) = hit;
                 if let Some(t) = cached_thumb {
                     self.set_video_thumbnail(seq, t);
                 }
                 self.on_video_inspected(seq, Ok(Some(cached_info)));
+                for (idx, maybe_t) in cached_pthumbs.into_iter().enumerate() {
+                    if let Some(t) = maybe_t {
+                        self.on_playlist_item_thumbnail(seq, idx, t);
+                    }
+                }
                 return;
             }
         }
@@ -1661,16 +1667,28 @@ impl Ctl {
         let fallback_thumb = ytdlp::youtube_id(&info.url)
             .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
 
+        let mut playlist_thumb_jobs: Vec<(usize, Option<String>, Option<String>)> = Vec::new();
+        let playlist_len = info.playlist_entries.len();
+        let cancel_bg = state.cancel.clone();
         if info.is_playlist {
             let p_rows: Vec<PlaylistVideoItem> = info
                 .playlist_entries
                 .iter()
-                .map(|e| PlaylistVideoItem {
-                    index: e.index as i32,
-                    title: e.title.as_str().into(),
-                    duration: e.duration.as_str().into(),
-                    uploader: e.uploader.as_str().into(),
-                    selected: true,
+                .enumerate()
+                .map(|(idx, e)| {
+                    let fb = ytdlp::youtube_id(&e.url)
+                        .map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+                    if e.thumbnail_url.is_some() || fb.is_some() {
+                        playlist_thumb_jobs.push((idx, e.thumbnail_url.clone(), fb));
+                    }
+                    PlaylistVideoItem {
+                        index: e.index as i32,
+                        title: e.title.as_str().into(),
+                        duration: e.duration.as_str().into(),
+                        uploader: e.uploader.as_str().into(),
+                        selected: true,
+                        thumbnail: slint::Image::default(),
+                    }
                 })
                 .collect();
             let count = p_rows.len() as i32;
@@ -1701,7 +1719,6 @@ impl Ctl {
 
             let need_sizes = ytdlp::has_pending_size_probes(&info);
             let probe_qualities = need_sizes.then(|| (info.qualities.clone(), info.duration_secs, state.headers.clone()));
-            let cancel_bg = state.cancel.clone();
             state.inspection = Some(info);
             if let Some((mut qualities, dur, hdrs)) = probe_qualities {
                 let client = self.client.clone();
@@ -1714,18 +1731,88 @@ impl Ctl {
                 });
             }
         }
-        if !cache_key.is_empty() {
+        let existing_pthumbs = if !cache_key.is_empty() {
+            let prev = self
+                .inspect_cache
+                .iter()
+                .rev()
+                .find(|e| e.want_playlist == cache_playlist && e.key == cache_key)
+                .map(|e| e.playlist_thumbs.clone())
+                .filter(|v| v.len() == playlist_len);
             self.inspect_cache.retain(|e| !(e.want_playlist == cache_playlist && e.key == cache_key));
             if self.inspect_cache.len() >= 24 {
                 self.inspect_cache.remove(0);
             }
+            let pthumbs = prev.clone().unwrap_or_else(|| vec![None; playlist_len]);
             self.inspect_cache.push(CachedInspection {
                 key: cache_key,
                 want_playlist: cache_playlist,
                 info: cache_info,
                 thumb: cached_thumb,
+                playlist_thumbs: pthumbs,
                 at: Instant::now(),
             });
+            prev
+        } else {
+            None
+        };
+        if !playlist_thumb_jobs.is_empty() {
+            let missing: Vec<(usize, Option<String>, Option<String>)> = match existing_pthumbs {
+                Some(ref cached) => playlist_thumb_jobs
+                    .into_iter()
+                    .filter(|(idx, _, _)| cached.get(*idx).and_then(|o| o.as_ref()).is_none())
+                    .collect(),
+                None => playlist_thumb_jobs,
+            };
+            if !missing.is_empty() {
+                let client = self.client.clone();
+                let cancel_thumbs = cancel_bg.clone();
+                self.rt.spawn(async move {
+                    let mut iter = missing.into_iter();
+                    let mut set = tokio::task::JoinSet::new();
+                    let spawn_one = |set: &mut tokio::task::JoinSet<(usize, Option<ytdlp::ThumbData>)>,
+                                     (idx, primary, fb): (usize, Option<String>, Option<String>)| {
+                        let cl = client.clone();
+                        set.spawn(async move {
+                            let mut loaded = match primary.as_deref() {
+                                Some(u) => ytdlp::fetch_small_thumbnail(&cl, u).await,
+                                None => None,
+                            };
+                            if loaded.is_none()
+                                && let Some(ref f) = fb
+                                && primary.as_deref() != Some(f.as_str())
+                            {
+                                loaded = ytdlp::fetch_small_thumbnail(&cl, f).await;
+                            }
+                            (idx, loaded)
+                        });
+                    };
+                    for _ in 0..8 {
+                        let Some(job) = iter.next() else { break };
+                        spawn_one(&mut set, job);
+                    }
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_thumbs.cancelled() => break,
+                            joined = set.join_next() => {
+                                match joined {
+                                    Some(Ok((idx, Some(t)))) => {
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            with_ctl(move |c| c.on_playlist_item_thumbnail(seq, idx, Arc::new(t)));
+                                        });
+                                    }
+                                    Some(_) => {}
+                                    None => break,
+                                }
+                                if let Some(job) = iter.next() {
+                                    spawn_one(&mut set, job);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         if need_thumb && (thumb_url.is_some() || fallback_thumb.is_some()) {
             let client = self.client.clone();
@@ -1762,6 +1849,29 @@ impl Ctl {
                 row.size = size.into();
                 m.set_row_data(idx, row);
             }
+        }
+    }
+
+    fn on_playlist_item_thumbnail(&mut self, seq: u64, idx: usize, thumb: Arc<ytdlp::ThumbData>) {
+        let Some(state) = self.video_inspect.as_ref().filter(|s| s.seq == seq) else { return };
+        let key = inspect_cache_key(&state.url, state.force_playlist);
+        let want_playlist = state.force_playlist;
+        if let Some(ui) = self.dialog_target() {
+            let model = ui.get_video_dialog_playlist_items();
+            if let Some(mut row) = model.row_data(idx) {
+                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&thumb.rgba, thumb.width, thumb.height);
+                row.thumbnail = slint::Image::from_rgba8(buf);
+                model.set_row_data(idx, row);
+            }
+        }
+        if let Some(entry) = self
+            .inspect_cache
+            .iter_mut()
+            .rev()
+            .find(|e| e.want_playlist == want_playlist && e.key == key)
+            && let Some(slot) = entry.playlist_thumbs.get_mut(idx)
+        {
+            *slot = Some(thumb);
         }
     }
 
