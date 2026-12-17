@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { IconButton, Button, Entry, Segmented, Card, Toggle, ProgressBar } from "components.slint";
-import { VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
+import { VideoQualityOption, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState } from "types.slint";
 
 /// "New download" dialog.
 export component AddDialog inherits Rectangle {
@@ -166,6 +166,13 @@ export component VideoDialogPanel inherits Rectangle {
     in property <[VideoSubtitleItem]> subtitles;
     in property <bool> show-subtitles: false;
     in-out property <int> tab: 0;
+    in property <bool> is-playlist: false;
+    in property <string> playlist-note;
+    in property <bool> has-playlist-switch: false;
+    in property <[PlaylistVideoItem]> playlist-items;
+    in property <int> playlist-selected-count: 0;
+    in-out property <int> playlist-quality: 0;
+    in-out property <bool> playlist-subfolder: true;
 
     callback close();
     callback refetch(string);
@@ -173,6 +180,9 @@ export component VideoDialogPanel inherits Rectangle {
     callback pick-cookies-file();
     callback toggle-subtitle(int);
     callback set-all-subtitles(bool);
+    callback load-playlist();
+    callback toggle-playlist-item(int);
+    callback set-all-playlist-items(bool);
     callback submit();
     callback begin-drag();
     callback minimize();
@@ -206,7 +216,7 @@ export component VideoDialogPanel inherits Rectangle {
                         ext-lbl := Text { text: root.extractor; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                     }
                     if root.extractor == "" : Rectangle { width: 34px; }
-                    Text { text: "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                    Text { text: root.is-playlist ? "Playlist Download Options" : "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
                     if root.window-controls : IconButton {
                         icon: @image-url("icons/minimize.svg");
                         tip: "Minimize";
@@ -366,12 +376,19 @@ export component VideoDialogPanel inherits Rectangle {
                                 spacing: 5px;
                                 alignment: center;
                                 Text { text: root.title; color: Theme.fg; font-size: 15px; font-weight: 700; wrap: word-wrap; max-height: 44px; overflow: elide; }
-                                if root.live-badge != "" : Text { text: root.live-badge; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
+                                if root.is-playlist && root.playlist-note != "" : Text { text: root.playlist-note; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
+                                if !root.is-playlist && root.live-badge != "" : Text { text: root.live-badge; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
+                                if !root.is-playlist && root.has-playlist-switch : HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text { text: "Part of a playlist"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+                                    Button { height: 26px; text: "Load Playlist"; clicked => { root.load-playlist(); } }
+                                }
                             }
                         }
                     }
 
-                    if root.show-subtitles : Segmented {
+                    if !root.is-playlist && root.show-subtitles : Segmented {
                         options: [
                             "Quality (" + root.qualities.length + ")",
                             "Subtitles (" + root.subtitles.length + ")"
@@ -379,7 +396,7 @@ export component VideoDialogPanel inherits Rectangle {
                         current <=> root.tab;
                     }
 
-                    Card {
+                    if !root.is-playlist : Card {
                         vertical-stretch: 1;
                         clip: true;
 
@@ -472,13 +489,110 @@ export component VideoDialogPanel inherits Rectangle {
                             }
                         }
                     }
+
+                    if root.is-playlist : Segmented {
+                        options: ["Best", "1080p", "720p", "480p", "Audio"];
+                        current <=> root.playlist-quality;
+                    }
+
+                    if root.is-playlist : Card {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        VerticalLayout {
+                            HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 8px;
+                                Button { height: 30px; text: "All"; clicked => { root.set-all-playlist-items(true); } }
+                                Button { height: 30px; text: "Clear"; clicked => { root.set-all-playlist-items(false); } }
+                                Text {
+                                    text: root.playlist-selected-count + " / " + root.playlist-items.length + " selected";
+                                    color: Theme.dim;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Save in folder"; color: Theme.fg; font-size: 12px; vertical-alignment: center; }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Toggle { checked <=> root.playlist-subfolder; }
+                                    }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            Flickable {
+                                vertical-stretch: 1;
+                                content-height: plist.preferred-height;
+                                plist := VerticalLayout {
+                                    for item[i] in root.playlist-items : Rectangle {
+                                        height: item.uploader != "" ? 46px : 40px;
+                                        background: pta.has-hover ? Theme.hover : transparent;
+                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    border-radius: 4px;
+                                                    border-width: 2px;
+                                                    border-color: item.selected ? Theme.accent : Theme.dim;
+                                                    background: item.selected ? Theme.accent : transparent;
+                                                    if item.selected : Image {
+                                                        source: @image-url("icons/check.svg");
+                                                        width: 10px;
+                                                        height: 10px;
+                                                        colorize: #ffffff;
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: item.index + "";
+                                                color: Theme.dim;
+                                                font-size: 12px;
+                                                min-width: 24px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Text { text: item.title; color: Theme.fg; font-size: 13px; font-weight: item.selected ? 600 : 400; overflow: elide; }
+                                                if item.uploader != "" : Text { text: item.uploader; color: Theme.dim; font-size: 11px; overflow: elide; }
+                                            }
+                                            if item.duration != "" : Text {
+                                                text: item.duration;
+                                                color: Theme.dim;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        pta := TouchArea { clicked => { root.toggle-playlist-item(i); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
             HorizontalLayout {
                 spacing: 10px;
                 alignment: end;
                 Button { text: "Cancel"; clicked => { root.close(); } }
-                if !root.loading && root.error == "" : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
+                if !root.loading && root.error == "" && !root.is-playlist : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
+                if !root.loading && root.error == "" && root.is-playlist : Button {
+                    text: root.playlist-selected-count == 1 ? "Download 1 video" : "Download " + root.playlist-selected-count + " videos";
+                    suggested: true;
+                    enabled: root.playlist-selected-count > 0;
+                    clicked => { root.submit(); }
+                }
             }
         }
     }
@@ -504,6 +618,13 @@ export component VideoDialog inherits Rectangle {
     in property <[VideoSubtitleItem]> subtitles;
     in property <bool> show-subtitles: false;
     in-out property <int> tab: 0;
+    in property <bool> is-playlist: false;
+    in property <string> playlist-note;
+    in property <bool> has-playlist-switch: false;
+    in property <[PlaylistVideoItem]> playlist-items;
+    in property <int> playlist-selected-count: 0;
+    in-out property <int> playlist-quality: 0;
+    in-out property <bool> playlist-subfolder: true;
 
     callback close();
     callback refetch(string);
@@ -511,6 +632,9 @@ export component VideoDialog inherits Rectangle {
     callback pick-cookies-file();
     callback toggle-subtitle(int);
     callback set-all-subtitles(bool);
+    callback load-playlist();
+    callback toggle-playlist-item(int);
+    callback set-all-playlist-items(bool);
     callback submit();
 
     property <float> p: root.open ? 1.0 : 0.0;
@@ -560,12 +684,22 @@ export component VideoDialog inherits Rectangle {
             subtitles: root.subtitles;
             show-subtitles: root.show-subtitles;
             tab <=> root.tab;
+            is-playlist: root.is-playlist;
+            playlist-note: root.playlist-note;
+            has-playlist-switch: root.has-playlist-switch;
+            playlist-items: root.playlist-items;
+            playlist-selected-count: root.playlist-selected-count;
+            playlist-quality <=> root.playlist-quality;
+            playlist-subfolder <=> root.playlist-subfolder;
             close => { root.close(); }
             refetch(u) => { root.refetch(u); }
             retry-with-browser(i) => { root.retry-with-browser(i); }
             pick-cookies-file => { root.pick-cookies-file(); }
             toggle-subtitle(i) => { root.toggle-subtitle(i); }
             set-all-subtitles(v) => { root.set-all-subtitles(v); }
+            load-playlist => { root.load-playlist(); }
+            toggle-playlist-item(i) => { root.toggle-playlist-item(i); }
+            set-all-playlist-items(v) => { root.set-all-playlist-items(v); }
             submit => { root.submit(); }
         }
     }

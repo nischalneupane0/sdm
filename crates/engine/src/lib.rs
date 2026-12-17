@@ -41,6 +41,20 @@ pub fn client() -> reqwest::Result<Client> {
         .build()
 }
 
+/// IPv4-only fallback client for dual-stack networks where IPv6 routes time out.
+pub fn client_ipv4() -> reqwest::Result<Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder()
+        .http1_only()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(10))
+        .pool_max_idle_per_host(16)
+        .build()
+}
+
 /// Client that stops on the first HTTP redirect so GitHub `/releases/latest` checks resolve in 1 RTT.
 pub fn no_redirect_client() -> reqwest::Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();

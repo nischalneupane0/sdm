@@ -1,12 +1,12 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
+import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
 import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, UpdatedDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
-export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState }
+export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState }
 
 /// One header bar (title and buttons on the right). Dragging it moves the window.
 component HeaderBar inherits Rectangle {
@@ -110,6 +110,13 @@ export component MainWindow inherits Window {
     in-out property <[VideoSubtitleItem]> video-dialog-subtitles;
     in-out property <bool> video-dialog-show-subtitles: false;
     in-out property <int> video-dialog-tab: 0;
+    in-out property <bool> video-dialog-is-playlist: false;
+    in-out property <string> video-dialog-playlist-note;
+    in-out property <bool> video-dialog-has-playlist-switch: false;
+    in-out property <[PlaylistVideoItem]> video-dialog-playlist-items;
+    in-out property <int> video-dialog-playlist-selected-count: 0;
+    in-out property <int> video-dialog-playlist-quality: 0;
+    in-out property <bool> video-dialog-playlist-subfolder: true;
     in property <[ToolItem]> tools;
     in property <bool> tools-any-missing: false;
     in property <bool> tools-any-available: false;
@@ -141,6 +148,9 @@ export component MainWindow inherits Window {
     callback pick-video-cookies-file();
     callback toggle-video-subtitle(int);
     callback set-all-video-subtitles(bool);
+    callback load-video-playlist();
+    callback toggle-playlist-item(int);
+    callback set-all-playlist-items(bool);
     callback submit-video-dialog();
     callback cancel-video-dialog();
     callback check-tool-update(int);
@@ -164,6 +174,7 @@ export component MainWindow inherits Window {
     callback pause-all();
     callback resume-all();
     callback clear-done();
+    callback clear-paused();
     callback open-download-folder();
     callback quit-requested();
     callback page-changed(int);
@@ -338,9 +349,11 @@ export component MainWindow inherits Window {
                             MenuButton {
                                 icon: @image-url("icons/more.svg");
                                 tip: "More Actions";
+                                items: 4;
                                 MenuItem { text: "Pause all"; icon: @image-url("icons/pause.svg"); clicked => { root.pause-all(); } }
                                 MenuItem { text: "Resume all"; icon: @image-url("icons/play.svg"); clicked => { root.resume-all(); } }
                                 MenuItem { text: "Clear completed"; icon: @image-url("icons/x.svg"); clicked => { root.clear-done(); } }
+                                MenuItem { text: "Clear paused"; icon: @image-url("icons/trash.svg"); clicked => { root.clear-paused(); } }
                             }
                         }
 
@@ -498,12 +511,22 @@ export component MainWindow inherits Window {
         subtitles: root.video-dialog-subtitles;
         show-subtitles: root.video-dialog-show-subtitles;
         tab <=> root.video-dialog-tab;
+        is-playlist: root.video-dialog-is-playlist;
+        playlist-note: root.video-dialog-playlist-note;
+        has-playlist-switch: root.video-dialog-has-playlist-switch;
+        playlist-items: root.video-dialog-playlist-items;
+        playlist-selected-count: root.video-dialog-playlist-selected-count;
+        playlist-quality <=> root.video-dialog-playlist-quality;
+        playlist-subfolder <=> root.video-dialog-playlist-subfolder;
         close => { root.cancel-video-dialog(); }
         refetch(u) => { root.inspect-video(u); }
         retry-with-browser(i) => { root.retry-video-with-browser(i); }
         pick-cookies-file => { root.pick-video-cookies-file(); }
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
+        load-playlist => { root.load-video-playlist(); }
+        toggle-playlist-item(i) => { root.toggle-playlist-item(i); }
+        set-all-playlist-items(v) => { root.set-all-playlist-items(v); }
         submit => { root.submit-video-dialog(); }
     }
 
@@ -615,12 +638,22 @@ export component VideoDialogWindow inherits Window {
     in property <[VideoSubtitleItem]> video-dialog-subtitles;
     in property <bool> video-dialog-show-subtitles: false;
     in-out property <int> video-dialog-tab: 0;
+    in property <bool> video-dialog-is-playlist: false;
+    in property <string> video-dialog-playlist-note;
+    in property <bool> video-dialog-has-playlist-switch: false;
+    in property <[PlaylistVideoItem]> video-dialog-playlist-items;
+    in property <int> video-dialog-playlist-selected-count: 0;
+    in-out property <int> video-dialog-playlist-quality: 0;
+    in-out property <bool> video-dialog-playlist-subfolder: true;
 
     callback inspect-video(string);
     callback retry-video-with-browser(int);
     callback pick-video-cookies-file();
     callback toggle-video-subtitle(int);
     callback set-all-video-subtitles(bool);
+    callback load-video-playlist();
+    callback toggle-playlist-item(int);
+    callback set-all-playlist-items(bool);
     callback submit-video-dialog();
     callback cancel-video-dialog();
     callback minimize();
@@ -658,12 +691,22 @@ export component VideoDialogWindow inherits Window {
             subtitles: root.video-dialog-subtitles;
             show-subtitles: root.video-dialog-show-subtitles;
             tab <=> root.video-dialog-tab;
+            is-playlist: root.video-dialog-is-playlist;
+            playlist-note: root.video-dialog-playlist-note;
+            has-playlist-switch: root.video-dialog-has-playlist-switch;
+            playlist-items: root.video-dialog-playlist-items;
+            playlist-selected-count: root.video-dialog-playlist-selected-count;
+            playlist-quality <=> root.video-dialog-playlist-quality;
+            playlist-subfolder <=> root.video-dialog-playlist-subfolder;
             close => { root.cancel-video-dialog(); }
             refetch(u) => { root.inspect-video(u); }
             retry-with-browser(i) => { root.retry-video-with-browser(i); }
             pick-cookies-file => { root.pick-video-cookies-file(); }
             toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
             set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
+            load-playlist => { root.load-video-playlist(); }
+            toggle-playlist-item(i) => { root.toggle-playlist-item(i); }
+            set-all-playlist-items(v) => { root.set-all-playlist-items(v); }
             submit => { root.submit-video-dialog(); }
             begin-drag => { root.begin-drag(); }
             minimize => { root.minimize(); }

@@ -92,10 +92,12 @@ export component Button inherits Rectangle {
     in property <image> icon;
     in property <bool> suggested: false;
     in property <bool> destructive: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: 34px;
     border-radius: 8px;
+    opacity: root.enabled ? 1.0 : 0.45;
     background: root.destructive
         ? (ta.pressed ? Theme.error.darker(0.25) : ta.has-hover ? Theme.error.brighter(0.1) : Theme.error)
         : root.suggested
@@ -115,6 +117,7 @@ export component Button inherits Rectangle {
         if root.text != "" : Text { text: root.text; color: (root.suggested || root.destructive) ? Theme.accent-fg : Theme.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
     }
     ta := TouchArea {
+        enabled: root.enabled;
         clicked => { root.clicked(); }
     }
 }

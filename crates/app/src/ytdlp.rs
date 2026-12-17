@@ -547,6 +547,138 @@ pub fn youtube_id(url: &str) -> Option<String> {
     None
 }
 
+/// Fast heuristic: does `url` point directly to a playlist/album/collection page
+/// (as opposed to a single video that happens to carry a `list=` parameter)?
+pub fn is_playlist_url(url: &str) -> bool {
+    let Ok(u) = engine::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    if host_matches(&host, "youtube.com") || host_matches(&host, "youtube-nocookie.com") {
+        if path == "/playlist" || path.starts_with("/playlist/") {
+            return true;
+        }
+        if path == "/watch" && youtube_id(url).is_none() && u.query_pairs().any(|(k, v)| k == "list" && !v.is_empty()) {
+            return true;
+        }
+    }
+    if host_matches(&host, "soundcloud.com") && path.contains("/sets/") {
+        return true;
+    }
+    if host_matches(&host, "bandcamp.com") && path.starts_with("/album/") {
+        return true;
+    }
+    if host_matches(&host, "vimeo.com") && (path.starts_with("/album/") || path.starts_with("/showcase/")) {
+        return true;
+    }
+    if host_matches(&host, "dailymotion.com") && path.starts_with("/playlist/") {
+        return true;
+    }
+    if host_matches(&host, "twitch.tv") && path.starts_with("/collections/") {
+        return true;
+    }
+    if host_matches(&host, "bilibili.com") && (path.contains("/list/") || path.contains("/medialist/")) {
+        return true;
+    }
+    false
+}
+
+const YOUTUBE_MIX_PLAYLIST_LIMIT: &str = "50";
+
+fn is_youtube_mix_list_id(list: &str) -> bool {
+    list.starts_with("RD") && !list.starts_with("RDCLAK")
+}
+
+fn is_youtube_video_id(s: &str) -> bool {
+    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn youtube_mix_seed_id(list: &str) -> Option<&str> {
+    if !is_youtube_mix_list_id(list) {
+        return None;
+    }
+    list.strip_prefix("RDAMVM")
+        .or_else(|| list.strip_prefix("RD"))
+        .filter(|id| is_youtube_video_id(id))
+}
+
+fn is_youtube_mix_url(url: &str) -> bool {
+    let Ok(u) = engine::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !(host_matches(&host, "youtube.com") || host_matches(&host, "youtu.be") || host_matches(&host, "youtube-nocookie.com")) {
+        return false;
+    }
+    u.query_pairs().any(|(k, v)| k == "list" && is_youtube_mix_list_id(&v))
+}
+
+/// Rewrite unviewable YouTube Mix `/playlist?list=RD<video_id>` URLs back to a
+/// `/watch?v=<video_id>&list=RD<video_id>` URL that YouTube and `yt-dlp` accept.
+fn normalize_playlist_inspect_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(u) = engine::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return trimmed.to_string();
+    };
+    if !(host_matches(&host, "youtube.com") || host_matches(&host, "youtube-nocookie.com")) {
+        return trimmed.to_string();
+    }
+    let path = u.path().to_ascii_lowercase();
+    if path != "/playlist" && !path.starts_with("/playlist/") {
+        return trimmed.to_string();
+    }
+    let Some(list) = u.query_pairs().find(|(k, _)| k == "list").map(|(_, v)| v.into_owned()) else {
+        return trimmed.to_string();
+    };
+    let Some(seed) = youtube_mix_seed_id(&list) else {
+        return trimmed.to_string();
+    };
+    let base_host = if host == "music.youtube.com" { "music.youtube.com" } else { "www.youtube.com" };
+    let Ok(mut out) = engine::Url::parse(&format!("https://{base_host}/watch")) else {
+        return trimmed.to_string();
+    };
+    out.query_pairs_mut().append_pair("v", seed).append_pair("list", &list);
+    out.into()
+}
+
+/// If `url` is a single video inside a playlist (e.g. `youtube.com/watch?v=...&list=PL...`),
+/// return the canonical playlist URL so the user can switch to downloading the full playlist.
+///
+/// For YouTube Mix/Radio playlists (`list=RD...`, excluding curated `RDCLAK...` lists),
+/// `/playlist?list=RD...` is rejected by YouTube as unviewable, so we keep `/watch?v=...&list=...`.
+pub fn playlist_url_from_video(url: &str) -> Option<String> {
+    if is_playlist_url(url) {
+        return None;
+    }
+    let u = engine::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    if host_matches(&host, "youtube.com") || host_matches(&host, "youtu.be") || host_matches(&host, "youtube-nocookie.com") {
+        let list = u.query_pairs().find(|(k, _)| k == "list").map(|(_, v)| v.into_owned()).filter(|s| !s.is_empty())?;
+        let base_host = if host == "music.youtube.com" { "music.youtube.com" } else { "www.youtube.com" };
+        if is_youtube_mix_list_id(&list) {
+            let vid = youtube_id(url)?;
+            let mut out = engine::Url::parse(&format!("https://{base_host}/watch")).ok()?;
+            out.query_pairs_mut().append_pair("v", &vid).append_pair("list", &list);
+            return Some(out.into());
+        }
+        let mut out = engine::Url::parse(&format!("https://{base_host}/playlist")).ok()?;
+        out.query_pairs_mut().append_pair("list", &list);
+        return Some(out.into());
+    }
+    None
+}
+
 /// Canonical key for deduplicating video URLs (e.g. `youtu.be/X` == `watch?v=X&t=30`).
 pub fn dedupe_key(url: &str) -> String {
     match youtube_id(url) {
@@ -559,7 +691,7 @@ pub fn dedupe_key(url: &str) -> String {
 pub async fn quick_title(client: &Client, url: &str) -> Option<String> {
     youtube_id(url)?;
     let oembed = engine::Url::parse_with_params("https://www.youtube.com/oembed", &[("format", "json"), ("url", url.trim())]).ok()?;
-    let resp = tokio::time::timeout(Duration::from_secs(4), client.get(oembed).send()).await.ok()?.ok()?;
+    let resp = send_get_with_ipv4_fallback(client, oembed.as_str(), Duration::from_secs(4), &[]).await?;
     if !resp.status().is_success() {
         return None;
     }
@@ -688,8 +820,33 @@ struct ChapterEntry {
     title: Option<String>,
 }
 
+#[derive(Clone, Deserialize)]
+struct ThumbnailEntry {
+    url: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+#[derive(Clone, Deserialize)]
+struct FlatEntry {
+    id: Option<String>,
+    title: Option<String>,
+    url: Option<String>,
+    webpage_url: Option<String>,
+    ie_key: Option<String>,
+    duration: Option<f64>,
+    duration_string: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    thumbnail: Option<String>,
+    thumbnails: Option<Vec<ThumbnailEntry>>,
+    entries: Option<Vec<Option<FlatEntry>>>,
+}
+
 #[derive(Deserialize)]
 struct Extract {
+    #[serde(rename = "_type")]
+    entry_type: Option<String>,
     id: Option<String>,
     title: Option<String>,
     ext: Option<String>,
@@ -704,6 +861,7 @@ struct Extract {
     duration: Option<f64>,
     duration_string: Option<String>,
     thumbnail: Option<String>,
+    thumbnails: Option<Vec<ThumbnailEntry>>,
     extractor_key: Option<String>,
     is_live: Option<bool>,
     was_live: Option<bool>,
@@ -711,6 +869,16 @@ struct Extract {
     subtitles: Option<HashMap<String, Vec<SubtitleEntry>>>,
     chapters: Option<Vec<ChapterEntry>>,
     formats: Option<Vec<FormatInfo>>,
+    entries: Option<Vec<Option<FlatEntry>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistEntry {
+    pub index: usize,
+    pub title: String,
+    pub url: String,
+    pub duration: String,
+    pub uploader: String,
 }
 
 #[derive(Clone)]
@@ -749,6 +917,7 @@ pub struct VideoChapterEntry {
     pub title: String,
 }
 
+#[derive(Clone)]
 pub struct VideoInspection {
     pub url: String,
     pub title: String,
@@ -765,6 +934,9 @@ pub struct VideoInspection {
     pub chapters_raw: Vec<(f64, f64, String)>,
     /// Cookie source that succeeded during inspection (e.g. `chrome` or `file:/path`), if any.
     pub resolved_cookies: Option<String>,
+    pub is_playlist: bool,
+    pub playlist_url: Option<String>,
+    pub playlist_entries: Vec<PlaylistEntry>,
 }
 
 #[derive(Clone)]
@@ -1323,12 +1495,164 @@ fn build_chapters(extract: &Extract) -> (Vec<VideoChapterEntry>, Vec<(f64, f64, 
     (ui_list, raw_list)
 }
 
+fn pick_thumbnail(direct: Option<&str>, list: Option<&[ThumbnailEntry]>) -> Option<String> {
+    if let Some(u) = direct.map(str::trim).filter(|s| s.starts_with("http://") || s.starts_with("https://")) {
+        return Some(u.to_string());
+    }
+    let items = list?;
+    items
+        .iter()
+        .filter_map(|t| {
+            let u = t.url.as_deref()?.trim();
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return None;
+            }
+            let area = u64::from(t.width.unwrap_or(0)) * u64::from(t.height.unwrap_or(0));
+            Some((area, u))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, u)| u.to_string())
+}
+
+fn is_unavailable_entry_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "[private video]" | "[deleted video]" | "[unavailable video]")
+}
+
+fn resolve_flat_entry_url(entry: &FlatEntry, parent_extractor: &str, parent_url: &str) -> Option<String> {
+    if let Some(u) = entry.webpage_url.as_deref().map(str::trim)
+        && (u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return Some(u.to_string());
+    }
+    if let Some(u) = entry.url.as_deref().map(str::trim)
+        && (u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return Some(u.to_string());
+    }
+    let ie = entry.ie_key.as_deref().unwrap_or(parent_extractor).to_ascii_lowercase();
+    let candidate_id = entry.id.as_deref().or(entry.url.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+    if ie.contains("youtube")
+        && let Some(id) = candidate_id
+        && !id.contains('/')
+        && !id.contains(' ')
+    {
+        return Some(format!("https://www.youtube.com/watch?v={id}"));
+    }
+    if let Some(rel) = entry.url.as_deref().map(str::trim).filter(|s| s.starts_with('/'))
+        && let Ok(base) = engine::Url::parse(parent_url)
+        && let Ok(joined) = base.join(rel)
+    {
+        return Some(joined.into());
+    }
+    None
+}
+
+fn collect_playlist_entries(
+    raw_entries: &[Option<FlatEntry>],
+    parent_extractor: &str,
+    parent_url: &str,
+    out: &mut Vec<PlaylistEntry>,
+    total_dur: &mut f64,
+    first_thumb: &mut Option<String>,
+) {
+    for item in raw_entries.iter().flatten() {
+        if let Some(nested) = item.entries.as_deref()
+            && !nested.is_empty()
+        {
+            collect_playlist_entries(nested, parent_extractor, parent_url, out, total_dur, first_thumb);
+            continue;
+        }
+        let raw_title = item.title.as_deref().unwrap_or("").trim();
+        if is_unavailable_entry_title(raw_title) {
+            continue;
+        }
+        let Some(entry_url) = resolve_flat_entry_url(item, parent_extractor, parent_url) else {
+            continue;
+        };
+        if first_thumb.is_none() {
+            *first_thumb = pick_thumbnail(item.thumbnail.as_deref(), item.thumbnails.as_deref());
+        }
+        if let Some(d) = item.duration.filter(|&d| d > 0.0 && d.is_finite()) {
+            *total_dur += d;
+        }
+        let duration = item
+            .duration_string
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| item.duration.filter(|&d| d > 0.0 && d.is_finite()).map(fmt_duration_secs))
+            .unwrap_or_default();
+        let title = if raw_title.is_empty() {
+            item.id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| engine::name_from_url(&entry_url))
+        } else {
+            raw_title.to_string()
+        };
+        let uploader = item
+            .channel
+            .clone()
+            .or_else(|| item.uploader.clone())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let index = out.len() + 1;
+        out.push(PlaylistEntry {
+            index,
+            title,
+            url: entry_url,
+            duration,
+            uploader,
+        });
+    }
+}
+
 pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspection> {
     let extract: Extract = serde_json::from_slice(raw_json)
         .map_err(|e| Error::External(format!("invalid yt-dlp metadata: {e}")))?;
     let title = extract.title.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| engine::name_from_url(url));
     let artist = extract.channel.clone().or_else(|| extract.uploader.clone()).filter(|s| !s.trim().is_empty());
-    let extractor = extract.extractor_key.clone().unwrap_or_default();
+    let raw_extractor = extract.extractor_key.clone().unwrap_or_default();
+    let extractor = if raw_extractor.eq_ignore_ascii_case("YoutubeTab") {
+        "Youtube".into()
+    } else {
+        raw_extractor
+    };
+
+    let is_playlist_type = extract.entry_type.as_deref() == Some("playlist")
+        || (extract.entries.is_some() && !extract_has_single_media(&extract));
+    if is_playlist_type {
+        let mut playlist_entries = Vec::new();
+        let mut total_dur = 0.0f64;
+        let mut first_thumb = None;
+        if let Some(raw_entries) = extract.entries.as_deref() {
+            collect_playlist_entries(raw_entries, &extractor, url, &mut playlist_entries, &mut total_dur, &mut first_thumb);
+        }
+        if playlist_entries.is_empty() {
+            return Err(Error::External("This playlist has no downloadable videos".into()));
+        }
+        let thumbnail_url = pick_thumbnail(extract.thumbnail.as_deref(), extract.thumbnails.as_deref()).or(first_thumb);
+        let duration = if total_dur > 0.0 { fmt_duration_secs(total_dur) } else { String::new() };
+        let count = playlist_entries.len();
+        let playlist_note = format!("{count} video{}", if count == 1 { "" } else { "s" });
+        return Ok(VideoInspection {
+            url: url.to_string(),
+            title,
+            extractor,
+            duration,
+            duration_secs: (total_dur > 0.0).then_some(total_dur),
+            artist,
+            thumbnail_url,
+            playlist_note,
+            live_badge: String::new(),
+            qualities: Vec::new(),
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+            chapters_raw: Vec::new(),
+            resolved_cookies: None,
+            is_playlist: true,
+            playlist_url: None,
+            playlist_entries,
+        });
+    }
+
     let is_live = extract.is_live == Some(true);
     let was_live = extract.was_live == Some(true);
     let live_badge = if is_live {
@@ -1343,7 +1667,8 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
         .clone()
         .or_else(|| extract.duration.map(fmt_duration_secs))
         .unwrap_or_else(|| if is_live { "LIVE".into() } else { String::new() });
-    let playlist_note = if url.contains("list=") || url.contains("/playlist") {
+    let playlist_url = playlist_url_from_video(url);
+    let playlist_note = if playlist_url.is_some() || url.contains("list=") || url.contains("/playlist") {
         "Single video from playlist".into()
     } else {
         String::new()
@@ -1352,6 +1677,7 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
     let qualities = build_qualities(url, &extract, raw_json);
     let subtitles = build_subtitles(&extract);
     let (chapters, chapters_raw) = build_chapters(&extract);
+    let thumbnail_url = pick_thumbnail(extract.thumbnail.as_deref(), extract.thumbnails.as_deref());
 
     Ok(VideoInspection {
         url: url.to_string(),
@@ -1360,7 +1686,7 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
         duration,
         duration_secs: extract.duration.filter(|&d| d > 0.0),
         artist,
-        thumbnail_url: extract.thumbnail,
+        thumbnail_url,
         playlist_note,
         live_badge,
         qualities,
@@ -1368,6 +1694,9 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
         chapters,
         chapters_raw,
         resolved_cookies: None,
+        is_playlist: false,
+        playlist_url,
+        playlist_entries: Vec::new(),
     })
 }
 
@@ -1405,7 +1734,7 @@ fn can_auto_upgrade_ytdlp(ytdlp: &Path) -> bool {
     due
 }
 
-fn extract_has_playable_media(e: &Extract) -> bool {
+fn extract_has_single_media(e: &Extract) -> bool {
     if e.url.is_some() {
         return true;
     }
@@ -1420,6 +1749,13 @@ fn extract_has_playable_media(e: &Extract) -> bool {
                 && (f.has_video() || f.has_audio() || f.height.is_some())
         })
     })
+}
+
+fn extract_has_playable_media(e: &Extract) -> bool {
+    if extract_has_single_media(e) {
+        return true;
+    }
+    e.entries.as_deref().is_some_and(|items| items.iter().any(Option::is_some))
 }
 
 pub fn is_keyring_locked_error(msg: &str) -> bool {
@@ -1779,11 +2115,21 @@ pub async fn probe_inspection_sizes(
         return;
     }
 
+    let probe_client = if let Some((first_url, _, _)) = pending.first()
+        && !is_ipv6_literal_url(first_url)
+        && prefer_ipv4_for_ytdlp(first_url).await
+        && let Some(v4) = ipv4_client()
+    {
+        v4.clone()
+    } else {
+        client.clone()
+    };
+
     let mut overrides: HashMap<String, (u64, bool)> = HashMap::new();
     let mut iter = pending.into_iter();
     let mut set = JoinSet::new();
     let spawn_one = |set: &mut JoinSet<(String, Option<(u64, bool)>)>, (u, is_hls, h): (String, bool, engine::HeaderMap)| {
-        let (cl, tok) = (client.clone(), cancel.clone());
+        let (cl, tok) = (probe_client.clone(), cancel.clone());
         set.spawn(async move {
             let res = if is_hls {
                 probe_hls_stream_size(&cl, &u, h, &tok).await
@@ -1869,12 +2215,36 @@ async fn enrich_inspection_sizes(
     probe_inspection_sizes(client, headers, &mut info.qualities, info.duration_secs, cancel, |_| {}).await;
 }
 
-/// Inspect full video metadata (`yt-dlp -J`) while publishing live steps into `phase`.
+/// Inspect full video or playlist metadata (`yt-dlp -J`) while publishing live steps into `phase`.
 pub async fn inspect_with_phase(
     client: &Client,
     url: &str,
     cookies: &str,
     headers: &[(String, String)],
+    phase: &phase::Phase,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<VideoInspection>> {
+    inspect_with_phase_mode(client, url, cookies, headers, is_playlist_url(url), phase, cancel).await
+}
+
+/// Explicitly inspect `url` as a playlist using `--flat-playlist --yes-playlist`.
+pub async fn inspect_playlist_with_phase(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    headers: &[(String, String)],
+    phase: &phase::Phase,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<VideoInspection>> {
+    inspect_with_phase_mode(client, url, cookies, headers, true, phase, cancel).await
+}
+
+async fn inspect_with_phase_mode(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    headers: &[(String, String)],
+    flat_playlist: bool,
     phase: &phase::Phase,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<VideoInspection>> {
@@ -1886,15 +2256,17 @@ pub async fn inspect_with_phase(
     };
 
     let Some((_extract, raw, resolved)) =
-        run_ytdlp_json(client, &mut ytdlp, url, None, headers, cookies.trim(), Some(phase), cancel).await?
+        run_ytdlp_json_mode(client, &mut ytdlp, url, None, headers, cookies.trim(), flat_playlist, Some(phase), cancel).await?
     else {
         return Ok(None);
     };
 
-    phase.set_detail("Parsing video formats");
+    phase.set_detail(if flat_playlist { "Parsing playlist items" } else { "Parsing video formats" });
     let mut info = parse_inspection(url, &raw)?;
     info.resolved_cookies = resolved;
-    mark_calculating_sizes(&mut info);
+    if !info.is_playlist {
+        mark_calculating_sizes(&mut info);
+    }
     Ok(Some(info))
 }
 
@@ -2192,14 +2564,57 @@ fn parse_html_head_preview(base_url: &str, html: &str) -> (Option<String>, Optio
     (title, thumb)
 }
 
+fn ipv4_client() -> Option<&'static Client> {
+    static V4: OnceLock<Option<Client>> = OnceLock::new();
+    V4.get_or_init(|| engine::client_ipv4().ok()).as_ref()
+}
+
+fn is_ipv6_literal_url(url: &str) -> bool {
+    engine::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.starts_with('[') || h.contains(':')))
+        .unwrap_or(false)
+}
+
+async fn send_get_once(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Option<engine::HttpResponse> {
+    let mut req = client.get(url);
+    for &(k, v) in extra_headers {
+        req = req.header(k, v);
+    }
+    tokio::time::timeout(timeout, req.send()).await.ok()?.ok()
+}
+
+async fn send_get_with_ipv4_fallback(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Option<engine::HttpResponse> {
+    let v4 = (!is_ipv6_literal_url(url)).then(ipv4_client).flatten();
+    if let Some(v4_client) = v4
+        && prefer_ipv4_for_ytdlp(url).await
+    {
+        return send_get_once(v4_client, url, timeout, extra_headers).await;
+    }
+    let first_timeout = if v4.is_some() {
+        timeout.min(Duration::from_secs(5))
+    } else {
+        timeout
+    };
+    if let Some(resp) = send_get_once(client, url, first_timeout, extra_headers).await {
+        return Some(resp);
+    }
+    let v4_client = v4?;
+    send_get_once(v4_client, url, timeout, extra_headers).await
+}
+
 async fn fetch_preview_json(client: &Client, url: &str) -> Option<Vec<u8>> {
-    let resp = tokio::time::timeout(
-        Duration::from_millis(2500),
-        client.get(url).header("user-agent", PREVIEW_UA).send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let resp = send_get_with_ipv4_fallback(client, url, Duration::from_millis(2500), &[("user-agent", PREVIEW_UA)]).await?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2208,13 +2623,11 @@ async fn fetch_preview_json(client: &Client, url: &str) -> Option<Vec<u8>> {
 }
 
 async fn fetch_head_preview(client: &Client, url: &str) -> (Option<String>, Option<String>) {
-    let Ok(Ok(mut resp)) = tokio::time::timeout(
+    let Some(mut resp) = send_get_with_ipv4_fallback(
+        client,
+        url.trim(),
         Duration::from_millis(3500),
-        client
-            .get(url.trim())
-            .header("user-agent", PREVIEW_UA)
-            .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-            .send(),
+        &[("user-agent", PREVIEW_UA), ("accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
     )
     .await
     else {
@@ -2343,7 +2756,17 @@ pub async fn quick_preview(client: &Client, url: &str, cancel: &CancellationToke
 
 /// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
 pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
-    let resp = tokio::time::timeout(Duration::from_secs(10), client.get(url).send()).await.ok()?.ok()?;
+    fetch_thumbnail_inner(client, url, true).await
+}
+
+/// Fast UI-only thumbnail fetch: skips full-resolution PNG re-encoding for WebP/other
+/// formats and uses fast triangle resampling since only preview pixels are displayed.
+pub async fn fetch_preview_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
+    fetch_thumbnail_inner(client, url, false).await
+}
+
+async fn fetch_thumbnail_inner(client: &Client, url: &str, encode_for_embed: bool) -> Option<ThumbData> {
+    let resp = send_get_with_ipv4_fallback(client, url, Duration::from_secs(10), &[]).await?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2359,13 +2782,15 @@ pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
             (bytes.to_vec(), "image/jpeg")
         } else if is_png {
             (bytes.to_vec(), "image/png")
-        } else {
+        } else if encode_for_embed {
             let mut png_bytes = Vec::new();
             img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).ok()?;
             (png_bytes, "image/png")
+        } else {
+            (Vec::new(), "image/png")
         };
         let resized = if img.width() > 384 || img.height() > 216 {
-            img.thumbnail(384, 216)
+            img.resize(384, 216, image::imageops::FilterType::Triangle)
         } else {
             img
         };
@@ -2483,6 +2908,14 @@ fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<temp
     temp_netscape_cookies_in(url, headers, None)
 }
 
+/// Pre-warm the IPv4/IPv6 network reachability probe in the background at app startup
+/// so the first link inspection does not wait on dual-stack detection.
+pub fn prewarm_network_hints(rt: &tokio::runtime::Handle) {
+    rt.spawn(async {
+        let _ = prefer_ipv4_for_ytdlp("https://www.youtube.com").await;
+    });
+}
+
 /// Detect dual-stack networks with blackholed IPv6 so `yt-dlp` (which tries every AAAA record
 /// sequentially before IPv4) does not stall for minutes in "Fetching video info…".
 async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
@@ -2507,7 +2940,7 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     {
         let guard = lock.lock().await;
         if let Some((cached, at)) = *guard
-            && at.elapsed() < Duration::from_secs(120)
+            && at.elapsed() < Duration::from_secs(600)
         {
             return cached;
         }
@@ -2529,12 +2962,29 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     let (Some(v4), Some(v6)) = (first_v4, first_v6) else {
         return false;
     };
-    let (r6, r4) = tokio::join!(
-        tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect(v6)),
-        tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(v4)),
-    );
-    let v6_ok = matches!(r6, Ok(Ok(_)));
-    let v4_ok = matches!(r4, Ok(Ok(_)));
+    let v6_fut = tokio::net::TcpStream::connect(v6);
+    let v4_fut = tokio::net::TcpStream::connect(v4);
+    tokio::pin!(v6_fut);
+    tokio::pin!(v4_fut);
+    let (v6_ok, v4_ok) = tokio::select! {
+        r6 = tokio::time::timeout(Duration::from_millis(800), &mut v6_fut) => {
+            if matches!(r6, Ok(Ok(_))) {
+                (true, false)
+            } else {
+                let r4 = tokio::time::timeout(Duration::from_millis(1200), &mut v4_fut).await;
+                (false, matches!(r4, Ok(Ok(_))))
+            }
+        }
+        r4 = tokio::time::timeout(Duration::from_millis(1500), &mut v4_fut) => {
+            if matches!(r4, Ok(Ok(_))) {
+                let r6 = tokio::time::timeout(Duration::from_millis(250), &mut v6_fut).await;
+                (matches!(r6, Ok(Ok(_))), true)
+            } else {
+                let r6 = tokio::time::timeout(Duration::from_millis(400), &mut v6_fut).await;
+                (matches!(r6, Ok(Ok(_))), false)
+            }
+        }
+    };
     let force_v4 = !v6_ok && v4_ok;
     if v6_ok || v4_ok {
         *lock.lock().await = Some((force_v4, std::time::Instant::now()));
@@ -2700,6 +3150,9 @@ fn extraction_step_from_stderr(line: &str) -> Option<(&'static str, &'static str
     if low.contains("extracting cookies") {
         return Some(("yt-dlp", "Reading browser cookies"));
     }
+    if low.contains("downloading playlist") || low.contains("downloading item ") || low.contains("downloading api json with unavailable videos") {
+        return Some(("yt-dlp", "Fetching playlist items"));
+    }
     if low.contains("downloading webpage") {
         return Some(("yt-dlp", "Fetching video page"));
     }
@@ -2731,12 +3184,14 @@ async fn run_ytdlp_json_once(
     format_expr: Option<&str>,
     headers: &[(String, String)],
     cookies: &str,
+    flat_playlist: bool,
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
     set_step(phase, "SDM", "Checking network");
     let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
-    run_ytdlp_json_once_with_timeout(ytdlp, url, format_expr, headers, cookies, force_ipv4, Duration::from_secs(45), phase, cancel).await
+    let timeout = if flat_playlist { Duration::from_secs(60) } else { Duration::from_secs(45) };
+    run_ytdlp_json_once_with_timeout_mode(ytdlp, url, format_expr, headers, cookies, force_ipv4, flat_playlist, timeout, phase, cancel).await
 }
 
 fn extract_url_from_stderr(line: &str) -> Option<(&str, &str)> {
@@ -2747,6 +3202,7 @@ fn extract_url_from_stderr(line: &str) -> Option<(&str, &str)> {
     (!url.is_empty()).then_some((tag, url))
 }
 
+#[allow(dead_code)]
 async fn run_ytdlp_json_once_with_timeout(
     ytdlp: &Path,
     url: &str,
@@ -2758,15 +3214,42 @@ async fn run_ytdlp_json_once_with_timeout(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
-    set_step(phase, "yt-dlp", "Starting video extractor");
+    run_ytdlp_json_once_with_timeout_mode(ytdlp, url, format_expr, headers, cookies, force_ipv4, false, timeout, phase, cancel).await
+}
+
+async fn run_ytdlp_json_once_with_timeout_mode(
+    ytdlp: &Path,
+    url: &str,
+    format_expr: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &str,
+    force_ipv4: bool,
+    flat_playlist: bool,
+    timeout: Duration,
+    phase: Option<&phase::Phase>,
+    cancel: &CancellationToken,
+) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
+    set_step(phase, "yt-dlp", if flat_playlist { "Fetching playlist info" } else { "Starting video extractor" });
+    let effective_url = if flat_playlist {
+        normalize_playlist_inspect_url(url)
+    } else {
+        url.to_string()
+    };
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-progress", "-v"]);
+    if flat_playlist {
+        cmd.args(["--dump-single-json", "--flat-playlist", "--yes-playlist", "--no-progress", "-v"]);
+        if is_youtube_mix_url(&effective_url) {
+            cmd.args(["--playlist-end", YOUTUBE_MIX_PLAYLIST_LIMIT]);
+        }
+    } else {
+        cmd.args(["--dump-single-json", "--no-playlist", "--no-progress", "-v"]);
+    }
     if let Some(fmt) = format_expr {
         cmd.args(["-f", fmt]);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, url, headers, cookies, force_ipv4);
-    cmd.arg("--").arg(url);
+    let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, &effective_url, headers, cookies, force_ipv4);
+    cmd.arg("--").arg(&effective_url);
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
     let mut group_guard = ProcessGroupGuard(child.id());
@@ -2866,6 +3349,20 @@ async fn run_ytdlp_json(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<(Extract, Vec<u8>, Option<String>)>> {
+    run_ytdlp_json_mode(client, ytdlp, url, format_expr, headers, cookies, false, phase, cancel).await
+}
+
+async fn run_ytdlp_json_mode(
+    client: &Client,
+    ytdlp: &mut PathBuf,
+    url: &str,
+    format_expr: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &str,
+    flat_playlist: bool,
+    phase: Option<&phase::Phase>,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<(Extract, Vec<u8>, Option<String>)>> {
     let requested = cookies.trim();
     let mut initial = if !requested.is_empty() {
         requested.to_string()
@@ -2880,7 +3377,7 @@ async fn run_ytdlp_json(
         locked_err = Some(err);
         initial.clear();
     }
-    let first_err = match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
+    let first_err = match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, flat_playlist, phase, cancel).await {
         Ok(Some((parsed, raw, stderr_str))) => {
             if !extract_has_playable_media(&parsed)
                 && stale_ytdlp_signal(&stderr_str)
@@ -2888,7 +3385,7 @@ async fn run_ytdlp_json(
                 && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
             {
                 *ytdlp = new_bin;
-                if let Some((p2, r2, _)) = run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel)
+                if let Some((p2, r2, _)) = run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, flat_playlist, phase, cancel)
                     .await
                     .map_err(|e| Error::External(format_ytdlp_error(e.lines().next().unwrap_or(&e))))?
                 {
@@ -2913,7 +3410,7 @@ async fn run_ytdlp_json(
         && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
     {
         *ytdlp = new_bin;
-        return match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
+        return match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, flat_playlist, phase, cancel).await {
             Ok(Some((p2, r2, _))) => {
                 if !initial.is_empty() {
                     cache_cookie_for_url(url, &initial);
@@ -2931,7 +3428,7 @@ async fn run_ytdlp_json(
         evict_cached_cookie(&initial);
         locked_err = Some(effective_err);
         set_step(phase, "yt-dlp", "Keyring locked · trying without cookies");
-        match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", phase, cancel).await {
+        match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", flat_playlist, phase, cancel).await {
             Ok(Some((p2, r2, _))) => return Ok(Some((p2, r2, None))),
             Ok(None) => return Ok(None),
             Err(e2) => effective_err = e2,
@@ -2958,7 +3455,7 @@ async fn run_ytdlp_json(
                 continue;
             }
             set_step(phase, "yt-dlp", &format!("Reading {name} cookies"));
-            match run_ytdlp_json_once(ytdlp, url, format_expr, headers, key, phase, cancel).await {
+            match run_ytdlp_json_once(ytdlp, url, format_expr, headers, key, flat_playlist, phase, cancel).await {
                 Ok(Some((p2, r2, _))) => {
                     cache_cookie_for_url(url, key);
                     return Ok(Some((p2, r2, Some(key.to_string()))));
@@ -5386,6 +5883,145 @@ mod tests {
         assert_eq!(youtube_clen(both_params), Some(999_999));
 
         assert_eq!(youtube_clen("https://example.com/sgovp/clen%3D46144391"), None);
+    }
+
+    #[test]
+    fn detects_playlist_urls_and_extracts_playlist_from_video() {
+        assert!(is_playlist_url("https://www.youtube.com/playlist?list=PL123"));
+        assert!(is_playlist_url("https://music.youtube.com/playlist?list=OLAK5uy_abc"));
+        assert!(is_playlist_url("https://soundcloud.com/artist/sets/album-1"));
+        assert!(is_playlist_url("https://artist.bandcamp.com/album/demo"));
+        assert!(is_playlist_url("https://vimeo.com/showcase/12345"));
+
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"));
+        assert!(!is_playlist_url("https://youtu.be/dQw4w9WgXcQ?list=PL123"));
+
+        assert_eq!(
+            playlist_url_from_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123").as_deref(),
+            Some("https://www.youtube.com/playlist?list=PL123")
+        );
+        assert_eq!(
+            playlist_url_from_video("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK1").as_deref(),
+            Some("https://music.youtube.com/playlist?list=OLAK1")
+        );
+        assert_eq!(
+            playlist_url_from_video("https://youtu.be/dQw4w9WgXcQ?list=PL99").as_deref(),
+            Some("https://www.youtube.com/playlist?list=PL99")
+        );
+        assert_eq!(playlist_url_from_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(playlist_url_from_video("https://www.youtube.com/playlist?list=PL123"), None);
+
+        // YouTube Mixes (RD...) must keep /watch?v=...&list=... because /playlist?list=RD... is unviewable.
+        assert_eq!(
+            playlist_url_from_video("https://www.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDQWngKmoRrMY&index=11").as_deref(),
+            Some("https://www.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDQWngKmoRrMY")
+        );
+        assert_eq!(
+            playlist_url_from_video("https://youtu.be/xAMOJ2PNfNQ?list=RDQWngKmoRrMY").as_deref(),
+            Some("https://www.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDQWngKmoRrMY")
+        );
+        assert_eq!(
+            playlist_url_from_video("https://music.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDAMVMQWngKmoRrMY").as_deref(),
+            Some("https://music.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDAMVMQWngKmoRrMY")
+        );
+        assert_eq!(
+            playlist_url_from_video("https://youtu.be/xAMOJ2PNfNQ?list=RDMM").as_deref(),
+            Some("https://www.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDMM")
+        );
+        // Curated YouTube Music playlists (RDCLAK...) still use /playlist?list=...
+        assert_eq!(
+            playlist_url_from_video("https://music.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDCLAK5uy_abc").as_deref(),
+            Some("https://music.youtube.com/playlist?list=RDCLAK5uy_abc")
+        );
+
+        assert!(is_youtube_mix_url("https://www.youtube.com/watch?v=xAMOJ2PNfNQ&list=RDQWngKmoRrMY"));
+        assert!(is_youtube_mix_url("https://www.youtube.com/playlist?list=RDQWngKmoRrMY"));
+        assert!(!is_youtube_mix_url("https://music.youtube.com/playlist?list=RDCLAK5uy_abc"));
+        assert!(!is_youtube_mix_url("https://www.youtube.com/playlist?list=PL123"));
+
+        assert_eq!(
+            normalize_playlist_inspect_url("https://www.youtube.com/playlist?list=RDQWngKmoRrMY"),
+            "https://www.youtube.com/watch?v=QWngKmoRrMY&list=RDQWngKmoRrMY"
+        );
+        assert_eq!(
+            normalize_playlist_inspect_url("https://music.youtube.com/playlist?list=RDAMVMQWngKmoRrMY"),
+            "https://music.youtube.com/watch?v=QWngKmoRrMY&list=RDAMVMQWngKmoRrMY"
+        );
+        assert_eq!(
+            normalize_playlist_inspect_url("https://www.youtube.com/playlist?list=RDMM"),
+            "https://www.youtube.com/playlist?list=RDMM"
+        );
+        assert_eq!(
+            normalize_playlist_inspect_url("https://www.youtube.com/playlist?list=PL123"),
+            "https://www.youtube.com/playlist?list=PL123"
+        );
+    }
+
+    #[test]
+    fn parses_flat_playlist_inspection_and_skips_unavailable() {
+        let json = br#"{
+            "_type": "playlist",
+            "id": "PL123",
+            "title": "Rust Talks",
+            "channel": "RustConf",
+            "extractor_key": "YoutubeTab",
+            "entries": [
+                {
+                    "_type": "url",
+                    "id": "vid1",
+                    "url": "https://www.youtube.com/watch?v=vid1",
+                    "title": "Opening Keynote",
+                    "duration": 185,
+                    "channel": "RustConf",
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/vid1/hqdefault.jpg", "width": 480, "height": 360}]
+                },
+                null,
+                {
+                    "_type": "url",
+                    "id": "priv1",
+                    "url": "https://www.youtube.com/watch?v=priv1",
+                    "title": "[Private video]"
+                },
+                {
+                    "_type": "url",
+                    "id": "del1",
+                    "title": "[Deleted video]"
+                },
+                {
+                    "_type": "url",
+                    "id": "vid2",
+                    "url": "vid2",
+                    "ie_key": "Youtube",
+                    "title": "Async Deep Dive",
+                    "duration": 65,
+                    "uploader": "Speaker B"
+                }
+            ]
+        }"#;
+        let info = parse_inspection("https://www.youtube.com/playlist?list=PL123", json).unwrap();
+        assert!(info.is_playlist);
+        assert_eq!(info.title, "Rust Talks");
+        assert_eq!(info.extractor, "Youtube");
+        assert_eq!(info.playlist_note, "2 videos");
+        assert_eq!(info.duration, "4:10");
+        assert_eq!(info.thumbnail_url.as_deref(), Some("https://i.ytimg.com/vi/vid1/hqdefault.jpg"));
+        assert_eq!(info.playlist_entries.len(), 2);
+        assert_eq!(info.playlist_entries[0].index, 1);
+        assert_eq!(info.playlist_entries[0].title, "Opening Keynote");
+        assert_eq!(info.playlist_entries[0].url, "https://www.youtube.com/watch?v=vid1");
+        assert_eq!(info.playlist_entries[0].duration, "3:05");
+        assert_eq!(info.playlist_entries[1].index, 2);
+        assert_eq!(info.playlist_entries[1].title, "Async Deep Dive");
+        assert_eq!(info.playlist_entries[1].url, "https://www.youtube.com/watch?v=vid2");
+        assert_eq!(info.playlist_entries[1].uploader, "Speaker B");
+
+        let empty_json = br#"{
+            "_type": "playlist",
+            "title": "Empty",
+            "entries": [{"title": "[Private video]", "url": "https://www.youtube.com/watch?v=x"}]
+        }"#;
+        assert!(parse_inspection("https://www.youtube.com/playlist?list=EMPTY", empty_json).is_err());
     }
 
     #[test]
