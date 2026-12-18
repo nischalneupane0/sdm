@@ -3404,6 +3404,14 @@ impl App {
         };
         ui.on_begin_drag(with_win(|win| drop(win.drag_window())));
         ui.on_toggle_maximize(with_win(|win| win.set_maximized(!win.is_maximized())));
+        ui.on_minimize_window({
+            let w = ui.as_weak();
+            move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.window().set_minimized(true);
+                }
+            }
+        });
         ui.on_begin_resize({
             let w = ui.as_weak();
             move |dir| {

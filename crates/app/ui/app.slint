@@ -11,10 +11,11 @@ export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir
 /// One header bar (title and buttons on the right). Dragging it moves the window.
 component HeaderBar inherits Rectangle {
     in property <string> title;
-    /// Show a close button at the end (only with SDM's own window frame).
+    /// Show window buttons (minimize and close) at the end (only with SDM's own window frame).
     in property <bool> closable;
     callback drag();
     callback toggle-max();
+    callback minimize();
     callback close();
     height: 56px;
 
@@ -39,7 +40,11 @@ component HeaderBar inherits Rectangle {
         @children
         if root.closable : VerticalLayout {
             alignment: center;
-            IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+            IconButton { icon: @image-url("icons/minimize.svg"); tip: "Minimize"; clicked => { root.minimize(); } }
+        }
+        if root.closable : VerticalLayout {
+            alignment: center;
+            IconButton { icon: @image-url("icons/x.svg"); tip: "Close"; clicked => { root.close(); } }
         }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
@@ -181,6 +186,7 @@ export component MainWindow inherits Window {
     callback begin-drag();
     callback begin-resize(ResizeDir);
     callback toggle-maximize();
+    callback minimize-window();
     callback close-window();
     callback frame-changed();
     callback check-update();
@@ -344,6 +350,7 @@ export component MainWindow inherits Window {
                             closable: root.custom-frame;
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
+                            minimize => { root.minimize-window(); }
                             close => { root.close-window(); }
                             VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/folder.svg"); tip: "Open Download Folder"; clicked => { root.open-download-folder(); } } }
                             MenuButton {
@@ -412,6 +419,7 @@ export component MainWindow inherits Window {
                             closable: root.custom-frame;
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
+                            minimize => { root.minimize-window(); }
                             close => { root.close-window(); }
                         }
                         PreferencesPage {
@@ -453,6 +461,7 @@ export component MainWindow inherits Window {
                             closable: root.custom-frame;
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
+                            minimize => { root.minimize-window(); }
                             close => { root.close-window(); }
                         }
                         ExtensionPage {
