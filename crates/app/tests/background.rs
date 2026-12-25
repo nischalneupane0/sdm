@@ -46,7 +46,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
         pump_until(20, "app quits once the download is finished", || QUIT.load(Ordering::SeqCst));
         assert_eq!(std::fs::read(dl.join("a.bin")).unwrap(), expected(4_000_000));
         let s = store::load_settings(&data);
-        assert_eq!((s.window_width, s.window_height), (1040, 720), "window size remembered");
+        assert_eq!((s.window_width, s.window_height), (840, 520), "window size remembered");
         drop(app);
         ui.hide().unwrap();
     }

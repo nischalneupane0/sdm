@@ -1024,7 +1024,7 @@ impl Ctl {
         let size = ui.window().size();
         let f = ui.window().scale_factor().max(0.5);
         let (w, h) = ((size.width as f32 / f) as i32, (size.height as f32 / f) as i32);
-        if w >= 760 && h >= 560 {
+        if w >= 680 && h >= 440 {
             self.win_size = (w, h);
         }
         Settings {
