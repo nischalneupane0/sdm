@@ -17,7 +17,7 @@ component HeaderBar inherits Rectangle {
     callback toggle-max();
     callback minimize();
     callback close();
-    height: 56px;
+    height: 50px;
 
     TouchArea {
         moved => { if (self.pressed) { root.drag(); } }
@@ -44,6 +44,10 @@ component HeaderBar inherits Rectangle {
         }
         if root.closable : VerticalLayout {
             alignment: center;
+            IconButton { icon: @image-url("icons/maximize.svg"); tip: "Maximize"; icon-size: 13px; clicked => { root.toggle-max(); } }
+        }
+        if root.closable : VerticalLayout {
+            alignment: center;
             IconButton { icon: @image-url("icons/x.svg"); tip: "Close"; clicked => { root.close(); } }
         }
     }
@@ -62,10 +66,10 @@ component Grip inherits TouchArea {
 export component MainWindow inherits Window {
     title: "Smart Download Manager";
     icon: @image-url("../../../packaging/icons/sdm-256.png");
-    min-width: 800px;
-    min-height: 560px;
-    preferred-width: 1100px;
-    preferred-height: 720px;
+    min-width: 680px;
+    min-height: 440px;
+    preferred-width: 840px;
+    preferred-height: 520px;
     // SDM draws its own header bar (like libadwaita apps); the system frame is the fallback.
     no-frame: root.custom-frame;
     background: root.custom-frame ? transparent : Theme.window;
@@ -247,8 +251,8 @@ export component MainWindow inherits Window {
         height: root.height;
         background: Theme.window;
         border-radius: root.custom-frame && !root.squared ? 12px : 0px;
-        border-width: root.custom-frame && !root.squared ? 1px : 0px;
-        border-color: Theme.border;
+        border-width: root.custom-frame && !root.squared ? 2px : 0px;
+        border-color: Theme.frame-border;
         clip: true;
         animate background { duration: 180ms; }
 
@@ -286,30 +290,50 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 // ---------------------------------------------------------- sidebar
                 Rectangle {
-                    width: 232px;
+                    width: 212px;
                     background: Theme.sidebar;
                     animate background { duration: 180ms; }
 
                     Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
 
                     VerticalLayout {
-                        HeaderBar {
-                            title: "SDM";
-                            drag => { root.begin-drag(); }
-                            toggle-max => { root.toggle-maximize(); }
+                        Rectangle {
+                            height: 50px;
+                            TouchArea {
+                                moved => { if (self.pressed) { root.begin-drag(); } }
+                                double-clicked => { root.toggle-maximize(); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 9px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        clip: true;
+                                        Image { width: 100%; height: 100%; source: @image-url("../../../packaging/icons/sdm-256.png"); image-fit: cover; }
+                                    }
+                                }
+                                Text { text: "SDM"; color: Theme.fg; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
                         }
 
                         VerticalLayout {
-                            padding: 12px;
-                            padding-right: 13px;
-                            spacing: 2px;
+                            padding: 10px;
+                            padding-right: 11px;
+                            spacing: 3px;
 
                             SidebarItem { icon: @image-url("icons/inbox.svg"); text: "All Downloads"; badge: root.count-all > 0 ? root.count-all + "" : ""; selected: root.page == 0; clicked => { root.page = 0; } }
                             SidebarItem { icon: @image-url("icons/activity.svg"); text: "Active"; badge: root.count-busy > 0 ? root.count-busy + "" : ""; selected: root.page == 1; clicked => { root.page = 1; } }
                             SidebarItem { icon: @image-url("icons/check.svg"); text: "Completed"; badge: root.done-count > 0 ? root.done-count + "" : ""; selected: root.page == 2; clicked => { root.page = 2; } }
                             SidebarItem { icon: @image-url("icons/pause.svg"); text: "Paused"; badge: root.count-stopped > 0 ? root.count-stopped + "" : ""; selected: root.page == 3; clicked => { root.page = 3; } }
 
-                            Rectangle { height: 17px; Rectangle { y: 8px; height: 1px; background: Theme.border; } }
+                            Rectangle { height: 15px; Rectangle { x: 4px; y: 7px; width: parent.width - 8px; height: 1px; background: Theme.separator; } }
 
                             SidebarItem { icon: @image-url("icons/settings.svg"); text: "Preferences"; selected: root.page == 4; clicked => { root.page = 4; } }
                             SidebarItem { icon: @image-url("icons/puzzle.svg"); text: "Browser Extension"; selected: root.page == 5; clicked => { root.page = 5; } }
@@ -317,17 +341,18 @@ export component MainWindow inherits Window {
                             Rectangle { vertical-stretch: 1; }
 
                             Card {
-                                height: 88px;
-                                Text { x: 14px; y: 12px; text: "Download speed"; color: Theme.dim; font-size: 12px; }
-                                Text { x: 14px; y: 28px; text: root.total-speed; color: Theme.fg; font-size: 18px; font-weight: 700; }
+                                height: 78px;
+                                border-radius: 10px;
+                                Text { x: 12px; y: 10px; text: "SPEED"; color: Theme.faint; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; }
+                                Text { x: 12px; y: 24px; text: root.total-speed; color: Theme.fg; font-size: 17px; font-weight: 700; }
                                 if root.speed-path != "" : Path {
-                                    x: 12px; y: 52px; width: parent.width - 24px; height: 28px;
+                                    x: 10px; y: 46px; width: parent.width - 20px; height: 24px;
                                     viewbox-width: 184; viewbox-height: 36;
                                     commands: root.speed-fill;
-                                    fill: @linear-gradient(180deg, Theme.accent.with-alpha(0.35) 0%, Theme.accent.with-alpha(0.0) 100%);
+                                    fill: @linear-gradient(180deg, Theme.accent.with-alpha(0.32) 0%, Theme.accent.with-alpha(0.0) 100%);
                                 }
                                 if root.speed-path != "" : Path {
-                                    x: 12px; y: 52px; width: parent.width - 24px; height: 28px;
+                                    x: 10px; y: 46px; width: parent.width - 20px; height: 24px;
                                     viewbox-width: 184; viewbox-height: 36;
                                     commands: root.speed-path;
                                     stroke: Theme.accent;
@@ -352,7 +377,6 @@ export component MainWindow inherits Window {
                             toggle-max => { root.toggle-maximize(); }
                             minimize => { root.minimize-window(); }
                             close => { root.close-window(); }
-                            VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/folder.svg"); tip: "Open Download Folder"; clicked => { root.open-download-folder(); } } }
                             MenuButton {
                                 icon: @image-url("icons/more.svg");
                                 tip: "More Actions";
@@ -365,34 +389,36 @@ export component MainWindow inherits Window {
                         }
 
                         VerticalLayout {
-                            padding: 20px;
-                            padding-left: max(20px, (parent.width - 820px) / 2);
-                            padding-right: max(20px, (parent.width - 820px) / 2);
-                            spacing: 16px;
+                            padding: 16px;
+                            padding-left: max(16px, (parent.width - 820px) / 2);
+                            padding-right: max(16px, (parent.width - 820px) / 2);
+                            spacing: 12px;
 
                             HorizontalLayout {
                                 spacing: 8px;
                                 Entry {
                                     horizontal-stretch: 1;
+                                    height: 38px;
                                     text <=> root.link-text;
-                                    placeholder: "Link";
+                                    placeholder: "Paste a download or video link…";
                                     icon: @image-url("icons/link.svg");
                                     accepted(t) => { root.add-quick(root.link-text); }
                                 }
-                                Button { height: 40px; icon: @image-url("icons/plus.svg"); text: ""; clicked => { root.open-dialog(); } }
-                                Button { height: 40px; text: "Download"; suggested: true; clicked => { root.add-quick(root.link-text); } }
+                                Button { height: 38px; icon: @image-url("icons/plus.svg"); text: ""; clicked => { root.open-dialog(); } }
+                                Button { height: 38px; text: "Download"; suggested: true; clicked => { root.add-quick(root.link-text); } }
                             }
 
                             Rectangle {
                                 vertical-stretch: 1;
                                 if root.downloads.length == 0 : VerticalLayout {
                                     alignment: center;
-                                    spacing: 8px;
+                                    spacing: 6px;
                                     HorizontalLayout {
                                         alignment: center;
-                                        Image { source: @image-url("icons/inbox.svg"); colorize: Theme.faint; width: 72px; height: 72px; }
+                                        Image { source: @image-url("icons/inbox.svg"); colorize: Theme.faint; width: 58px; height: 58px; }
                                     }
-                                    Text { text: root.empty-titles[root.page]; color: Theme.fg; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                                    Text { text: root.empty-titles[root.page]; color: Theme.fg; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
+                                    Text { text: "Paste a link above or capture from the browser extension"; color: Theme.faint; font-size: 12px; horizontal-alignment: center; }
                                 }
                                 if root.downloads.length > 0 : Card {
                                     clip: true;
@@ -621,10 +647,10 @@ export component MainWindow inherits Window {
 export component VideoDialogWindow inherits Window {
     title: "Video Download Options";
     icon: @image-url("../../../packaging/icons/sdm-256.png");
-    min-width: 620px;
-    min-height: 520px;
-    preferred-width: 760px;
-    preferred-height: 630px;
+    min-width: 560px;
+    min-height: 460px;
+    preferred-width: 680px;
+    preferred-height: 540px;
     no-frame: root.custom-frame;
     background: root.custom-frame ? transparent : Theme.window;
     default-font-size: 14px;
@@ -674,8 +700,8 @@ export component VideoDialogWindow inherits Window {
         height: root.height;
         background: Theme.window;
         border-radius: root.custom-frame ? 16px : 0px;
-        border-width: root.custom-frame ? 1px : 0px;
-        border-color: Theme.border;
+        border-width: root.custom-frame ? 2px : 0px;
+        border-color: Theme.frame-border;
         clip: true;
 
         VideoDialogPanel {

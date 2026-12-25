@@ -16,12 +16,294 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   const actionApi = api.action;
   const tabUrls = new Map();
+  const tabMedia = new Map(); // tabId -> Map<normUrl, MediaItem>
+  const MAX_MEDIA_PER_TAB = 25;
+  const MIN_DIRECT_MEDIA_BYTES = 150 * 1024;
+  const MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|m4v|flv|m4a|mp3|aac|opus)(\?|#|$)/i;
+  const SEGMENT_RE = /(\/(seg|segment|chunk|frag|fragment)[-_]?\d+|\.ts(\?|#|$)|\.m4s(\?|#|$))/i;
+
+  function mediaStorageKey(tabId) {
+    return 'sdm_media_' + tabId;
+  }
+
+  function persistTabMedia(tabId) {
+    if (!api.storage || !api.storage.session) return;
+    const map = tabMedia.get(tabId);
+    const items = map ? Array.from(map.values()) : [];
+    try {
+      if (items.length > 0) {
+        api.storage.session.set({ [mediaStorageKey(tabId)]: items }, () => void api.runtime.lastError);
+      } else {
+        api.storage.session.remove(mediaStorageKey(tabId), () => void api.runtime.lastError);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  const iconBitmaps = new Map();
+  const badgeCache = new Map();
+  const DEFAULT_ICON_PATHS = {
+    16: 'icons/icon16.png',
+    32: 'icons/icon32.png',
+    48: 'icons/icon48.png',
+  };
+
+  async function loadIconBitmap(size) {
+    if (iconBitmaps.has(size)) return iconBitmaps.get(size);
+    if (typeof createImageBitmap !== 'function' || typeof fetch !== 'function' || !api.runtime || !api.runtime.getURL) {
+      return null;
+    }
+    try {
+      const resp = await fetch(api.runtime.getURL('icons/icon' + size + '.png'));
+      const blob = await resp.blob();
+      const bmp = await createImageBitmap(blob);
+      iconBitmaps.set(size, bmp);
+      return bmp;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function renderBadgedIcon(count) {
+    const label = count > 99 ? '99' : String(count);
+    if (badgeCache.has(label)) return badgeCache.get(label);
+    if (typeof OffscreenCanvas !== 'function') return null;
+    const out = {};
+    for (const size of [16, 32, 48]) {
+      const bmp = await loadIconBitmap(size);
+      if (!bmp) return null;
+      const canvas = new OffscreenCanvas(size, size);
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, size, size);
+      ctx.drawImage(bmp, 0, 0, size, size);
+
+      const twoDigits = label.length >= 2;
+      const r = twoDigits ? size * 0.28 : size * 0.24;
+      const cx = size - r - size * 0.01;
+      const cy = size - r - size * 0.01;
+
+      // Subtle white halo separates the red circle cleanly without hiding the logo.
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + Math.max(0.75, size * 0.03), 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#e53935';
+      ctx.fill();
+
+      const fontSize = Math.max(7, Math.round(size * (twoDigits ? 0.34 : 0.39)));
+      ctx.font = '700 ' + fontSize + 'px system-ui, -apple-system, "Segoe UI", sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, cx, cy + size * 0.02);
+
+      out[size] = ctx.getImageData(0, 0, size, size);
+    }
+    if (badgeCache.size > 40) badgeCache.clear();
+    badgeCache.set(label, out);
+    return out;
+  }
+
+  function updateMediaBadge(tabId) {
+    if (!actionApi) return;
+    const targetUrl = tabUrls.get(tabId) || '';
+    const map = tabMedia.get(tabId);
+    const count = (!V.isSupportedVideoPage(targetUrl) && map) ? map.size : 0;
+
+    if (typeof actionApi.setIcon === 'function' && typeof OffscreenCanvas === 'function') {
+      try {
+        if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: '' });
+      } catch (_) { /* ignore */ }
+      if (count <= 0) {
+        try { actionApi.setIcon({ tabId, path: DEFAULT_ICON_PATHS }); } catch (_) { /* ignore */ }
+        return;
+      }
+      renderBadgedIcon(count)
+        .then((imageData) => {
+          if (!imageData) {
+            if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: String(Math.min(count, 99)) });
+            if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
+            if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
+            return;
+          }
+          // Re-check tab still has media before applying async icon.
+          const latest = tabMedia.get(tabId);
+          if (latest && latest.size > 0) {
+            try {
+              actionApi.setIcon({ tabId, imageData }, () => {
+                if (api.runtime && api.runtime.lastError && typeof actionApi.setBadgeText === 'function') {
+                  actionApi.setBadgeText({ tabId, text: String(Math.min(latest.size, 99)) });
+                  if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
+                  if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
+                }
+              });
+            } catch (_) { /* ignore */ }
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (typeof actionApi.setBadgeText !== 'function') return;
+    try {
+      actionApi.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : '' });
+      if (count > 0) {
+        if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
+        if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function headerVal(headers, name) {
+    if (!Array.isArray(headers)) return '';
+    const lower = name.toLowerCase();
+    const h = headers.find((x) => x && String(x.name || '').toLowerCase() === lower);
+    return h && h.value ? String(h.value).trim() : '';
+  }
+
+  function classifyMedia(url, contentType, contentLength) {
+    if (!url || !/^https?:\/\//i.test(url)) return null;
+    if (SEGMENT_RE.test(url)) return null;
+    const ct = (contentType || '').split(';')[0].trim().toLowerCase();
+    const isHls = /\.m3u8(\?|#|$)/i.test(url)
+      || ct === 'application/vnd.apple.mpegurl'
+      || ct === 'application/x-mpegurl'
+      || ct === 'audio/mpegurl';
+    const isDash = /\.mpd(\?|#|$)/i.test(url) || ct === 'application/dash+xml';
+    if (isHls) return { kind: 'HLS', isStream: true, ext: 'm3u8' };
+    if (isDash) return { kind: 'DASH', isStream: true, ext: 'mpd' };
+
+    const isVideoCt = ct.startsWith('video/');
+    const isAudioCt = ct.startsWith('audio/');
+    const extMatch = url.match(MEDIA_EXT_RE);
+    if (!isVideoCt && !isAudioCt && !extMatch) return null;
+    if (contentLength > 0 && contentLength < MIN_DIRECT_MEDIA_BYTES) return null;
+    const ext = extMatch ? extMatch[1].toLowerCase() : (isAudioCt ? 'mp3' : 'mp4');
+    return { kind: ext.toUpperCase(), isStream: false, ext };
+  }
+
+  function mediaLabel(url, info) {
+    try {
+      const u = new URL(url);
+      const last = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+      if (last && last.length > 2 && last.length <= 80 && !/^(index|playlist|master|manifest)\./i.test(last)) {
+        return last;
+      }
+      if (info.isStream) return (last || info.kind + ' stream') + ' (' + u.hostname.replace(/^www\./, '') + ')';
+      return u.hostname.replace(/^www\./, '') + ' ' + info.kind;
+    } catch (_) {
+      return info.kind + ' media';
+    }
+  }
+
+  function recordMedia(tabId, details) {
+    if (typeof tabId !== 'number' || tabId < 0) return;
+    const url = details && details.url;
+    if (!url) return;
+    const ct = headerVal(details.responseHeaders, 'content-type');
+    const clRaw = headerVal(details.responseHeaders, 'content-length');
+    const contentLength = clRaw ? parseInt(clRaw, 10) || 0 : 0;
+    const info = classifyMedia(url, ct, contentLength);
+    if (!info) return;
+
+    let map = tabMedia.get(tabId);
+    if (!map) {
+      map = new Map();
+      tabMedia.set(tabId, map);
+    }
+    const existing = map.get(url);
+    if (existing) {
+      if (contentLength > existing.size) existing.size = contentLength;
+      return;
+    }
+    if (map.size >= MAX_MEDIA_PER_TAB) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
+    let host = '';
+    try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) { /* ignore */ }
+    const initiator = (details && typeof details.initiator === 'string' && /^https?:\/\//i.test(details.initiator))
+      ? details.initiator
+      : '';
+    map.set(url, {
+      url,
+      kind: info.kind,
+      isStream: info.isStream,
+      ext: info.ext,
+      label: mediaLabel(url, info),
+      host,
+      initiator,
+      size: contentLength,
+      at: Date.now(),
+    });
+    persistTabMedia(tabId);
+    updateMediaBadge(tabId);
+  }
+
+  // Restore per-tab detected media from session storage when the service worker wakes or reloads.
+  if (api.storage && api.storage.session) {
+    try {
+      api.storage.session.get(null, (all) => {
+        void (api.runtime && api.runtime.lastError);
+        if (!all || typeof all !== 'object') return;
+        for (const [k, items] of Object.entries(all)) {
+          if (!k.startsWith('sdm_media_') || !Array.isArray(items) || items.length === 0) continue;
+          const tabId = parseInt(k.slice('sdm_media_'.length), 10);
+          if (!Number.isFinite(tabId) || tabId < 0) continue;
+          const map = new Map();
+          for (const it of items) {
+            if (it && it.url) map.set(it.url, it);
+          }
+          if (map.size > 0) {
+            tabMedia.set(tabId, map);
+            updateMediaBadge(tabId);
+          }
+        }
+      });
+    } catch (_) { /* ignore */ }
+  }
+
+  function clearTabMedia(tabId) {
+    tabMedia.delete(tabId);
+    persistTabMedia(tabId);
+    updateMediaBadge(tabId);
+  }
+
+  if (api.webRequest && api.webRequest.onHeadersReceived) {
+    try {
+      api.webRequest.onHeadersReceived.addListener(
+        (details) => {
+          if (!details || details.statusCode < 200 || details.statusCode >= 400) return;
+          if (details.tabId < 0) return;
+          // Ignore top-level document navigations.
+          if (details.type === 'main_frame') return;
+          recordMedia(details.tabId, details);
+        },
+        { urls: ['<all_urls>'] },
+        ['responseHeaders'],
+      );
+    } catch (_) { /* ignore */ }
+  }
 
   function applyTabAction(tabId, url) {
     if (!actionApi || typeof tabId !== 'number' || tabId < 0) return;
     if (url) {
       if (tabUrls.size > 200) tabUrls.clear();
+      const prev = tabUrls.get(tabId);
       tabUrls.set(tabId, url);
+      if (prev && prev !== url) {
+        try {
+          const p = new URL(prev);
+          const n = new URL(url);
+          if (p.origin !== n.origin || p.pathname !== n.pathname || p.search !== n.search) {
+            clearTabMedia(tabId);
+          }
+        } catch (_) {
+          clearTabMedia(tabId);
+        }
+      }
     }
     const targetUrl = url || tabUrls.get(tabId) || '';
     const supported = V.isSupportedVideoPage(targetUrl);
@@ -29,14 +311,17 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     // state back to default on every navigation commit.
     try {
       actionApi.setPopup({ tabId, popup: supported ? '' : 'popup.html' });
-      if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: '' });
       if (typeof actionApi.setTitle === 'function') actionApi.setTitle({ tabId, title: supported ? 'Open in SDM' : 'SDM' });
     } catch (_) { /* ignore */ }
+    updateMediaBadge(tabId);
   }
 
   if (api.tabs) {
     if (api.tabs.onRemoved) {
-      api.tabs.onRemoved.addListener((tabId) => tabUrls.delete(tabId));
+      api.tabs.onRemoved.addListener((tabId) => {
+        tabUrls.delete(tabId);
+        clearTabMedia(tabId);
+      });
     }
     if (api.tabs.onUpdated) {
       api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -185,6 +470,28 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
           })
           .catch(() => {});
         sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'sdm-get-media') {
+        const tabId = msg.tabId;
+        const map = tabMedia.get(tabId);
+        if (map && map.size > 0) {
+          const items = Array.from(map.values()).sort((a, b) => {
+            if (a.isStream !== b.isStream) return a.isStream ? -1 : 1;
+            return (b.size || 0) - (a.size || 0) || b.at - a.at;
+          });
+          sendResponse({ items });
+          return;
+        }
+        if (api.storage && api.storage.session) {
+          api.storage.session.get(mediaStorageKey(tabId), (res) => {
+            void (api.runtime && api.runtime.lastError);
+            const items = (res && res[mediaStorageKey(tabId)]) || [];
+            sendResponse({ items });
+          });
+          return true;
+        }
+        sendResponse({ items: [] });
         return;
       }
       if (msg.type === 'sdm-mark-save-as') {

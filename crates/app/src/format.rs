@@ -66,7 +66,7 @@ pub fn friendly(e: &engine::Error) -> String {
     use engine::Error as E;
     match e {
         E::Http(s) => match s.as_u16() {
-            403 => "Server refused access (403)".into(),
+            403 => "Access denied (403). Open the original link in your browser.".into(),
             404 => "File not found (404)".into(),
             429 | 503 => "Server is busy (too many connections)".into(),
             code => format!("Server error ({code})"),

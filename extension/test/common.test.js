@@ -113,6 +113,21 @@ test('leaves blob:, data:, file: and local Service Worker decrypt downloads to t
   assert.equal(calls.native.length, 0);
 });
 
+test('keeps Google contribution downloads in the browser after a redirect', async () => {
+  const { V, calls } = load();
+  const finalUrl = 'https://contribution.usercontent.google.com/download';
+  assert.equal(await V.captureDownload({
+    id: 40,
+    url: 'https://example.com/archive',
+    finalUrl,
+    filename: 'archive.zip',
+    mime: 'application/zip',
+  }), false);
+  assert.equal(calls.pause.length, 0);
+  assert.equal(calls.native.length, 0);
+  assert.equal(calls.cancel.length, 0);
+});
+
 test('does nothing while capture is switched off', async () => {
   const { V, calls } = load({ storage: { enabled: false } });
   assert.equal(await V.captureDownload({ id: 4, url: 'https://example.com/a.zip' }), false);

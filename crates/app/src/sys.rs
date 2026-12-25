@@ -18,6 +18,31 @@ pub fn open(path: &Path) {
     spawn(c);
 }
 
+/// Reveal `path` selected inside the system file manager when supported.
+pub fn reveal(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let p = path.to_string_lossy().replace('/', "\\");
+        let p = p.strip_prefix(r"\\?\").unwrap_or(&p);
+        let mut c = Command::new("explorer.exe");
+        c.raw_arg(format!("/select,\"{p}\""));
+        spawn(c);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(path);
+        spawn(c);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            open(parent);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn escape_markup(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")

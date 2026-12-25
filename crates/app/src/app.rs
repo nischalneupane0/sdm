@@ -165,6 +165,22 @@ impl EtaClock {
     }
 }
 
+fn thumb_to_slint_image(thumb: &ytdlp::ThumbData) -> slint::Image {
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&thumb.rgba, thumb.width, thumb.height);
+    slint::Image::from_rgba8(buf)
+}
+
+fn item_thumbnail_url(url: &str, prefs: Option<&ytdlp::VideoPrefs>) -> Option<String> {
+    if let Some(u) = prefs
+        .and_then(|p| p.thumbnail_url.as_deref())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return Some(u.to_string());
+    }
+    ytdlp::youtube_id(url).map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+}
+
 struct Item {
     id: i32,
     url: String,
@@ -180,6 +196,7 @@ struct Item {
     video_prefs: Option<ytdlp::VideoPrefs>,
     video_pre_extract: Option<Arc<ytdlp::PreExtracted>>,
     video_thumb: Option<Arc<ytdlp::ThumbData>>,
+    video_thumb_img: Option<slint::Image>,
     video_fallback_tried: bool,
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
@@ -380,6 +397,7 @@ impl Item {
             },
             speed: speed.into(),
             detail: detail.into(),
+            thumbnail: self.video_thumb_img.clone().unwrap_or_default(),
         }
     }
 
@@ -430,6 +448,7 @@ impl Item {
             video_prefs: s.video_prefs,
             video_pre_extract: None,
             video_thumb: None,
+            video_thumb_img: None,
             state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
             url: s.url,
             headers: s.headers,
@@ -517,12 +536,52 @@ enum Added {
     Invalid,
 }
 
+fn is_generic_video_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    let stem = low
+        .strip_suffix(".m3u8")
+        .or_else(|| low.strip_suffix(".mpd"))
+        .or_else(|| low.strip_suffix(".mp4"))
+        .or_else(|| low.strip_suffix(".webm"))
+        .or_else(|| low.strip_suffix(".mkv"))
+        .unwrap_or(&low)
+        .trim();
+    matches!(
+        stem,
+        "" | "master" | "index" | "playlist" | "manifest" | "video" | "stream" | "media" | "untitled" | "chunklist" | "prog_index"
+    ) || stem.starts_with("master ")
+        || stem.starts_with("index ")
+        || stem.starts_with("playlist ")
+        || (stem.len() >= 16 && !stem.contains(' ') && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_'))
+}
+
+fn take_page_title_header(headers: &mut Vec<(String, String)>) -> Option<String> {
+    let mut found = None;
+    headers.retain(|(k, v)| {
+        if k.eq_ignore_ascii_case("x-sdm-page-title") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && found.is_none() {
+                found = Some(trimmed.to_string());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
 struct VideoDialogState {
     seq: u64,
     url: String,
     phase: Arc<ytdlp::phase::Phase>,
     cancel: CancellationToken,
     headers: Vec<(String, String)>,
+    page_title: Option<String>,
     force_playlist: bool,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
@@ -651,7 +710,48 @@ fn with_ctl(f: impl FnOnce(&mut Ctl) + 'static) {
     f(&mut c);
 }
 
-/// Show, unminimize, and immediately raise `handle` above any active browser
+/// Clamp a window to the active monitor's usable area (reserving space for
+/// the taskbar) and center it both horizontally and vertically on screen.
+fn center_window_on_monitor(win: &slint::Window, expected_logical: Option<(f32, f32)>) {
+    win.with_winit_window(|w| {
+        if w.is_maximized() {
+            return;
+        }
+        let Some(monitor) = w.current_monitor().or_else(|| w.primary_monitor()) else {
+            return;
+        };
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let scale = w.scale_factor().max(1.0);
+        // Reserve room for the OS taskbar / panel (approx 48 logical px vertically) and small margins.
+        let taskbar_px = (48.0 * scale).round() as u32;
+        let max_w = mon_size.width.saturating_sub((32.0 * scale).round() as u32).max(400);
+        let max_h = mon_size.height.saturating_sub(taskbar_px + (32.0 * scale).round() as u32).max(320);
+
+        let cur = w.outer_size();
+        let (mut target_w, mut target_h) = match expected_logical {
+            Some((lw, lh)) if lw >= 100.0 && lh >= 100.0 => (
+                (lw as f64 * scale).round() as u32,
+                (lh as f64 * scale).round() as u32,
+            ),
+            _ => (cur.width, cur.height),
+        };
+        if target_w == 0 || target_h == 0 {
+            return;
+        }
+        if target_w > max_w || target_h > max_h {
+            target_w = target_w.min(max_w);
+            target_h = target_h.min(max_h);
+            let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(target_w, target_h));
+        }
+        let usable_h = mon_size.height.saturating_sub(taskbar_px);
+        let x = mon_pos.x + ((mon_size.width.saturating_sub(target_w)) / 2) as i32;
+        let y = mon_pos.y + ((usable_h.saturating_sub(target_h)) / 2) as i32;
+        w.set_outer_position(winit::dpi::PhysicalPosition::new(x.max(mon_pos.x), y.max(mon_pos.y)));
+    });
+}
+
+/// Show, unminimize, center, and immediately raise `handle` above any active browser
 /// window (using a brief `AlwaysOnTop` pulse so XWayland/Mutter places it in
 /// front immediately instead of suppressing focus behind native Wayland Chrome).
 fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
@@ -661,6 +761,7 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     // and pulse it on already-mapped windows to override focus-stealing suppression.
     win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
     let _ = handle.show();
+    center_window_on_monitor(win, None);
     win.request_redraw();
     win.with_winit_window(|w| w.focus_window());
 
@@ -673,6 +774,7 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     Timer::single_shot(Duration::from_millis(120), move || {
         let current = RAISE_SEQ.with(|s| s.get());
         if let Some(h) = weak.upgrade() {
+            center_window_on_monitor(h.window(), None);
             h.window().with_winit_window(|w| {
                 if current == seq {
                     w.set_window_level(winit::window::WindowLevel::Normal);
@@ -792,6 +894,12 @@ fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, 
 /// IPC thread -> verify intercepted browser HTTP(S) captures via a single probe off the
 /// UI thread before accepting, then commit on the UI thread with the already-open stream.
 fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine::Client) -> ipc::Reply {
+    if msg.source == Some(ipc::Source::Extension)
+        && let ipc::Request::Add { ref url, intercept: true, .. } = msg.req
+        && engine::Url::parse(url.trim()).is_ok_and(|url| url.host_str() == Some("contribution.usercontent.google.com"))
+    {
+        return ipc::Reply::err("Continue this Google download in your browser");
+    }
     let pre_probed = if msg.source == Some(ipc::Source::Extension)
         && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false } = msg.req
     {
@@ -1184,6 +1292,7 @@ impl Ctl {
                 self.items[i].video_prefs = None;
                 self.items[i].video_pre_extract = None;
                 self.items[i].video_thumb = None;
+                self.items[i].video_thumb_img = None;
             }
             if self.items[i].job().is_none() {
                 self.start(i);
@@ -1221,6 +1330,7 @@ impl Ctl {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            video_thumb_img: None,
             video_fallback_tried: false,
             headers,
             state: State::Queued,
@@ -1388,12 +1498,13 @@ impl Ctl {
     fn open_video_dialog_target_mode(
         &mut self,
         url: &str,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
         standalone: bool,
         force: bool,
         force_playlist: bool,
         initial_quality: Option<i32>,
     ) {
+        let page_title = take_page_title_header(&mut headers);
         let url = url.trim();
         if !is_http_link(url) {
             if !standalone {
@@ -1434,6 +1545,7 @@ impl Ctl {
             phase: phase.clone(),
             cancel: cancel.clone(),
             headers: headers.clone(),
+            page_title: page_title.clone(),
             force_playlist: want_playlist,
             inspection: None,
             thumb: None,
@@ -1467,7 +1579,7 @@ impl Ctl {
         target.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
         target.set_video_dialog_error(SharedString::new());
         target.set_video_dialog_auth_required(false);
-        target.set_video_dialog_title(SharedString::new());
+        target.set_video_dialog_title(page_title.as_deref().unwrap_or("").into());
         target.set_video_dialog_extractor(SharedString::new());
         target.set_video_dialog_duration(SharedString::new());
         target.set_video_dialog_live_badge(SharedString::new());
@@ -1635,7 +1747,7 @@ impl Ctl {
         ui.set_video_dialog_loading(false);
         ui.set_video_dialog_status(SharedString::new());
         self.refresh_tools_from_disk();
-        let info = match res {
+        let mut info = match res {
             Ok(Some(info)) => info,
             Ok(None) => return,
             Err(e) => {
@@ -1649,6 +1761,20 @@ impl Ctl {
             ytdlp::cache_cookie_for_url(&info.url, resolved);
         }
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+
+        if !info.is_playlist && is_generic_video_title(&info.title) {
+            let chosen = state
+                .page_title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Untitled".to_string());
+            info.title = chosen.clone();
+            for q in &mut info.qualities {
+                if let Some(pre) = q.pre_extract.as_mut() {
+                    Arc::make_mut(pre).title = chosen.clone();
+                }
+            }
+        }
 
         ui.set_video_dialog_title(info.title.as_str().into());
         ui.set_video_dialog_extractor(info.extractor.as_str().into());
@@ -2055,6 +2181,7 @@ impl Ctl {
                     video_prefs: Some(prefs),
                     video_pre_extract: None,
                     video_thumb: None,
+                    video_thumb_img: None,
                     video_fallback_tried: false,
                     headers: state.headers.clone(),
                     state: State::Queued,
@@ -2165,6 +2292,7 @@ impl Ctl {
             self.items[i].video_format = Some(q.format_expr.clone());
             self.items[i].video_prefs = Some(prefs);
             self.items[i].video_pre_extract = q.pre_extract.clone();
+            self.items[i].video_thumb_img = thumb.as_deref().map(thumb_to_slint_image);
             self.items[i].video_thumb = thumb;
             if !state.headers.is_empty() {
                 self.items[i].headers = state.headers;
@@ -2189,6 +2317,7 @@ impl Ctl {
             video_format: Some(q.format_expr.clone()),
             video_prefs: Some(prefs),
             video_pre_extract: q.pre_extract.clone(),
+            video_thumb_img: thumb.as_deref().map(thumb_to_slint_image),
             video_thumb: thumb,
             video_fallback_tried: false,
             headers: state.headers,
@@ -2415,6 +2544,11 @@ impl Ctl {
 
     fn open_folder(&self, id: i32) {
         let Some(it) = self.idx(id).map(|i| &self.items[i]) else { return };
+        if let Some(p) = it.path.as_ref().filter(|p| p.exists()) {
+            self.toast("Showing in folder…");
+            sys::reveal(p);
+            return;
+        }
         let dir = it.path.as_ref().and_then(|p| p.parent()).unwrap_or(&it.dir);
         if dir.exists() {
             self.toast("Opening folder…");
@@ -2526,7 +2660,7 @@ impl Ctl {
             ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog } => {
                 let trimmed = url.trim();
                 let is_video = ytdlp::is_video_url(trimmed);
-                if (from_extension && open_dialog && is_video) || ytdlp::is_playlist_url(trimmed) {
+                if (from_extension && open_dialog) || ytdlp::is_playlist_url(trimmed) {
                     if !from_extension {
                         self.raise();
                     }
@@ -2568,6 +2702,67 @@ impl Ctl {
                 reply
             }
         }
+    }
+
+    fn set_item_thumbnail(&mut self, id: i32, thumb: Arc<ytdlp::ThumbData>) {
+        if let Some(i) = self.idx(id) {
+            self.items[i].video_thumb_img = Some(thumb_to_slint_image(&thumb));
+            self.items[i].video_thumb = Some(thumb);
+            self.sync_row(i);
+        }
+    }
+
+    fn load_missing_item_thumbnails(&self) {
+        let targets: Vec<(i32, String, Option<String>)> = self
+            .items
+            .iter()
+            .filter(|it| it.video_thumb_img.is_none())
+            .filter_map(|it| {
+                let primary = item_thumbnail_url(&it.url, it.video_prefs.as_ref())?;
+                let fallback = ytdlp::youtube_id(&it.url)
+                    .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
+                    .filter(|fb| fb != &primary);
+                Some((it.id, primary, fallback))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        self.rt.spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            let mut iter = targets.into_iter();
+            let spawn_next = |set: &mut tokio::task::JoinSet<(i32, Option<ytdlp::ThumbData>)>,
+                              item: (i32, String, Option<String>),
+                              cl: engine::Client| {
+                set.spawn(async move {
+                    let (id, url, fallback) = item;
+                    let mut loaded = ytdlp::fetch_small_thumbnail(&cl, &url).await;
+                    if loaded.is_none()
+                        && let Some(fb) = fallback
+                    {
+                        loaded = ytdlp::fetch_small_thumbnail(&cl, &fb).await;
+                    }
+                    (id, loaded)
+                });
+            };
+            for _ in 0..4 {
+                if let Some(item) = iter.next() {
+                    spawn_next(&mut set, item, client.clone());
+                }
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok((id, Some(t))) = res {
+                    let thumb = Arc::new(t);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctl(move |c| c.set_item_thumbnail(id, thumb));
+                    });
+                }
+                if let Some(item) = iter.next() {
+                    spawn_next(&mut set, item, client.clone());
+                }
+            }
+        });
     }
 
     fn raise(&mut self) {
@@ -3220,8 +3415,19 @@ impl App {
         ui.set_background_mode(s.keep_running);
         ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         ui.set_version(ipc::VERSION.into());
-        if s.window_width >= 760 && s.window_height >= 560 {
-            ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
+        let (init_w, init_h) = if s.window_width >= 680 && s.window_height >= 440 {
+            (s.window_width as f32, s.window_height as f32)
+        } else {
+            (840.0_f32, 520.0_f32)
+        };
+        ui.window().set_size(slint::LogicalSize::new(init_w, init_h));
+        {
+            let weak_center = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(80), move || {
+                if let Some(u) = weak_center.upgrade() {
+                    center_window_on_monitor(u.window(), Some((init_w, init_h)));
+                }
+            });
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
         ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
@@ -3392,6 +3598,7 @@ impl App {
             with_ctl(|c| c.on_window_close());
             CloseRequestResponse::HideWindow
         });
+        ctl.borrow().load_missing_item_thumbnails();
 
         // Window management for SDM's own header bar (no controller state involved).
         let with_win = |f: fn(&winit::window::Window)| {
@@ -3517,6 +3724,7 @@ mod tests {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            video_thumb_img: None,
             video_fallback_tried: false,
             headers: Vec::new(),
             state: State::Queued,

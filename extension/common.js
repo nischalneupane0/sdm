@@ -305,6 +305,10 @@
    */
   function isBrowserHandledDownload(item) {
     if (!item) return false;
+    if ([item.url, item.finalUrl].some(url => {
+      try { return new URL(url).hostname === 'contribution.usercontent.google.com'; }
+      catch (_) { return false; }
+    })) return true;
     if (item.byExtensionId) {
       let ownId = '';
       try { ownId = (api().runtime && api().runtime.id) || ''; } catch (_) { /* ignore */ }
@@ -357,6 +361,7 @@
       if (cookie) headers['Cookie'] = cookie;
     }
     if (extra && extra.referrer) headers['Referer'] = extra.referrer;
+    if (extra && extra.pageTitle) headers['X-SDM-Page-Title'] = String(extra.pageTitle).trim();
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);

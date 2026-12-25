@@ -294,6 +294,49 @@ export component PreferencesPage inherits Rectangle {
     }
 }
 
+component StepRow inherits Rectangle {
+    in property <string> num;
+    in property <string> title;
+    in property <string> value;
+    in property <bool> divider: true;
+    min-height: 50px;
+    if root.divider : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: Theme.accent-soft;
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(Theme.dark ? 0.35 : 0.25);
+                Text {
+                    text: root.num;
+                    color: Theme.accent-text;
+                    font-size: 12px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: root.title; color: Theme.fg; font-size: 13.5px; font-weight: 600; wrap: word-wrap; }
+            Text { text: root.value; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+}
+
 export component ExtensionPage inherits Rectangle {
     in property <ExtState> ext-state;
     callback setup();
@@ -314,12 +357,60 @@ export component ExtensionPage inherits Rectangle {
                 }
             }
             Row {
-                title: "Chrome / Edge / Brave";
-                Button { text: "Chrome Web Store"; suggested: true; clicked => { root.open-store(); } }
+                title: "Browser link (Native Host)";
+                value: "Connects the unpacked extension to SDM desktop.";
+                Button { text: root.ext-state == ExtState.not-set-up ? "Link Browsers" : "Re-link Browsers"; suggested: true; clicked => { root.setup(); } }
             }
             Row {
-                title: "Browser link (Native Host)";
-                Button { text: root.ext-state == ExtState.not-set-up ? "Link Browsers" : "Re-link Browsers"; suggested: root.ext-state == ExtState.not-set-up; clicked => { root.setup(); } }
+                title: "Chrome Web Store";
+                value: "Optional if you prefer store updates over loading manually.";
+                Button { text: "Open Store"; clicked => { root.open-store(); } }
+            }
+        }
+
+        Group {
+            title: "How to install (Load unpacked)";
+            StepRow {
+                num: "1";
+                divider: false;
+                title: "Open your browser's Extensions page";
+                value: "Visit chrome://extensions (Chrome), edge://extensions (Edge), or brave://extensions (Brave).";
+            }
+            StepRow {
+                num: "2";
+                title: "Turn on Developer mode";
+                value: "Toggle Developer mode on in the top-right corner of the Extensions page.";
+            }
+            StepRow {
+                num: "3";
+                title: "Load the sdm_extension folder";
+                value: "Click Load unpacked and select the sdm_extension folder (the one containing manifest.json). Keep that folder where it is.";
+            }
+            StepRow {
+                num: "4";
+                title: "Link to SDM Desktop";
+                value: "Click Re-link Browsers above if the extension popup shows Offline, then pin the SDM icon to your toolbar.";
+            }
+        }
+
+        Group {
+            title: "How to use";
+            Row {
+                title: "Direct downloads";
+                value: "Normal file downloads in your browser are automatically handed over to SDM.";
+                divider: false;
+            }
+            Row {
+                title: "YouTube & supported video sites";
+                value: "Click the SDM toolbar icon (or right-click → Download with SDM) to choose quality and download.";
+            }
+            Row {
+                title: "Embedded web videos";
+                value: "Play the video briefly on the page, then click the SDM icon to see detected streams (HLS, DASH, MP4) with Download buttons.";
+            }
+            Row {
+                title: "Updating & tip";
+                value: "Disable any older Web Store copy to avoid duplicates. After replacing files, click Reload on chrome://extensions.";
             }
         }
     }
