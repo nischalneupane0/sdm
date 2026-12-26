@@ -628,18 +628,26 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     return (b.size || 0) - (a.size || 0) || b.at - a.at;
   }
 
-  function getBestMedia(tabId) {
+  function getBestMedia(tabId, preferRecent) {
     const map = tabMedia.get(tabId);
     if (!map || map.size === 0) return null;
-    const sorted = Array.from(map.values()).sort(compareMedia);
-    return sorted[0] || null;
+    const arr = Array.from(map.values());
+    if (preferRecent) {
+      arr.sort((a, b) => {
+        if (Boolean(a.isAudio) !== Boolean(b.isAudio)) return a.isAudio ? 1 : -1;
+        return (b.at || 0) - (a.at || 0);
+      });
+      return arr[0] || null;
+    }
+    arr.sort(compareMedia);
+    return arr[0] || null;
   }
 
-  async function getBestMediaAsync(tabId) {
-    const immediate = getBestMedia(tabId);
+  async function getBestMediaAsync(tabId, preferRecent) {
+    const immediate = getBestMedia(tabId, preferRecent);
     if (immediate) return immediate;
     await sessionMediaReady;
-    const restored = getBestMedia(tabId);
+    const restored = getBestMedia(tabId, preferRecent);
     if (restored) return restored;
     if (!api.storage || !api.storage.session) return null;
     return new Promise((resolve) => {
@@ -651,7 +659,9 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
             resolve(null);
             return;
           }
-          const sorted = items.slice().sort(compareMedia);
+          const sorted = items.slice().sort(preferRecent
+            ? (a, b) => (Boolean(a.isAudio) !== Boolean(b.isAudio) ? (a.isAudio ? 1 : -1) : (b.at || 0) - (a.at || 0))
+            : compareMedia);
           resolve(sorted[0] || null);
         });
       } catch (_) {
@@ -718,10 +728,11 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         }).catch(() => {});
         return;
       }
+      const isStory = isFacebookStoryUrl(tab.url) || isInstagramStoryUrl(tab.url);
       const isSocialFeed = isSocialFeedUrl(tab.url);
-      const hasImmediateMedia = Boolean(getBestMedia(tab.id));
+      const hasImmediateMedia = Boolean(getBestMedia(tab.id, isStory));
       const pageQueryBudget = (!isSocialFeed && hasImmediateMedia && fallbackTabTitle) ? 80 : 250;
-      Promise.all([extractorsLoaded, queryPageVideo(tab.id, pageQueryBudget), getBestMediaAsync(tab.id)]).then(([, pageVideo, best]) => {
+      Promise.all([extractorsLoaded, queryPageVideo(tab.id, pageQueryBudget), getBestMediaAsync(tab.id, isStory)]).then(([, pageVideo, best]) => {
         const resolvedTitle = V.cleanPageTitle(pageVideo && pageVideo.title, tab.url) || fallbackTabTitle;
         const pageThumbnail = (pageVideo && pageVideo.thumbnail) || '';
         if (V.isSupportedVideoPage(tab.url) && !isInstagramStoryUrl(tab.url)) {

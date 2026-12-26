@@ -141,31 +141,8 @@
     return Boolean(u && (u.includes('fbcdn.net') || u.includes('cdninstagram.com')));
   }
 
-  function extractDashPairFromSlice(text, startPos, maxLen) {
-    const slice = text.slice(startPos, startPos + maxLen);
-    let idx = slice.indexOf('"dash_manifest":"');
-    let keyLen = '"dash_manifest":"'.length;
-    if (idx === -1) {
-      idx = slice.indexOf('"video_dash_manifest":"');
-      keyLen = '"video_dash_manifest":"'.length;
-    }
-    if (idx === -1) return null;
-    const start = idx + keyLen;
-    // Scan until unescaped closing quote of the JSON string value.
-    let end = start;
-    while (end < slice.length && end - start < 40000) {
-      const ch = slice[end];
-      if (ch === '\\') {
-        end += 2;
-        continue;
-      }
-      if (ch === '"') break;
-      end++;
-    }
-    if (end <= start || end >= slice.length) return null;
-    const xml = unescapeDashXml(slice.slice(start, end));
-    if (!xml.includes('<BaseURL>') || !isMetaCdnUrl(xml)) return null;
-
+  function extractDashPairFromXml(xml) {
+    if (!xml || !xml.includes('<BaseURL>') || !isMetaCdnUrl(xml)) return null;
     let bestVideo = null;
     let bestAudio = null;
     const repRe = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/gi;
@@ -193,6 +170,31 @@
     }
     if (!bestVideo) return null;
     return { url: bestVideo.url, audioUrl: bestAudio ? bestAudio.url : '' };
+  }
+
+  function extractDashPairFromSlice(text, startPos, maxLen) {
+    const slice = text.slice(startPos, startPos + maxLen);
+    let idx = slice.indexOf('"dash_manifest":"');
+    let keyLen = '"dash_manifest":"'.length;
+    if (idx === -1) {
+      idx = slice.indexOf('"video_dash_manifest":"');
+      keyLen = '"video_dash_manifest":"'.length;
+    }
+    if (idx === -1) return null;
+    const start = idx + keyLen;
+    // Scan until unescaped closing quote of the JSON string value.
+    let end = start;
+    while (end < slice.length && end - start < 40000) {
+      const ch = slice[end];
+      if (ch === '\\') {
+        end += 2;
+        continue;
+      }
+      if (ch === '"') break;
+      end++;
+    }
+    if (end <= start || end >= slice.length) return null;
+    return extractDashPairFromXml(unescapeDashXml(slice.slice(start, end)));
   }
 
   const FB_THUMB_PATTERNS = [
@@ -294,6 +296,138 @@
     return null;
   }
 
+  function findActiveVideoInMainWorld() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    const videos = Array.from(document.querySelectorAll('video'));
+    let best = null;
+    let bestScore = 0;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 1;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 1;
+    for (const v of videos) {
+      if (!v || typeof v.getBoundingClientRect !== 'function') continue;
+      const r = v.getBoundingClientRect();
+      const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+      const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+      const area = ix * iy;
+      if (area <= 0) continue;
+      const playing = !v.paused && v.currentTime > 0 ? 1.5 : 1;
+      const score = area * playing;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function extractFbFromReactFiber(videoEl) {
+    const result = { videoId: '', url: '', audioUrl: '', thumbUrl: '' };
+    if (!videoEl || typeof videoEl !== 'object') return result;
+    let fiberKey = '';
+    try {
+      fiberKey = Object.keys(videoEl).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) || '';
+    } catch (_) {
+      return result;
+    }
+    if (!fiberKey) return result;
+
+    const seen = new Set();
+    const scanObj = (obj, depth) => {
+      if (!obj || typeof obj !== 'object' || depth > 5 || seen.has(obj) || seen.size > 250) return;
+      seen.add(obj);
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < Math.min(obj.length, 10); i++) scanObj(obj[i], depth + 1);
+        return;
+      }
+      if (!result.videoId) {
+        for (const k of ['videoID', 'videoId', 'video_id']) {
+          const v = obj[k];
+          if ((typeof v === 'string' || typeof v === 'number') && /^\d{10,22}$/.test(String(v))) {
+            result.videoId = String(v);
+            break;
+          }
+        }
+      }
+      if (!result.url) {
+        for (const k of ['browser_native_hd_url', 'playable_url_quality_hd', 'progressive_url', 'browser_native_sd_url', 'playable_url', 'hdSrc', 'sdSrc']) {
+          const v = obj[k];
+          if (typeof v === 'string' && isMetaCdnUrl(v)) {
+            const u = normalizeUrl(stripFbRange(v));
+            if (u) {
+              result.url = u;
+              break;
+            }
+          }
+        }
+      }
+      if (!result.url) {
+        for (const k of ['dash_manifest', 'dash_manifest_xml_string', 'dashManifest']) {
+          const v = obj[k];
+          if (typeof v === 'string' && v.includes('<BaseURL>') && isMetaCdnUrl(v)) {
+            const pair = extractDashPairFromXml(v);
+            if (pair && pair.url) {
+              result.url = pair.url;
+              if (pair.audioUrl) result.audioUrl = pair.audioUrl;
+              break;
+            }
+          }
+        }
+      }
+      if (!result.thumbUrl) {
+        const pt = obj.preferred_thumbnail && obj.preferred_thumbnail.image && obj.preferred_thumbnail.image.uri;
+        const ti = obj.thumbnailImage && obj.thumbnailImage.uri;
+        const ft = obj.first_frame_thumbnail;
+        const pi = obj.preview_image && obj.preview_image.uri;
+        for (const raw of [pt, ti, ft, pi]) {
+          if (typeof raw === 'string' && isMetaCdnUrl(raw) && !raw.includes('/rsrc.php/')) {
+            const u = normalizeUrl(raw);
+            if (u) {
+              result.thumbUrl = u;
+              break;
+            }
+          }
+        }
+      }
+      for (const k of ['videoData', 'video', 'media', 'story', 'card', 'implementations', 'videoDeliveryResponseFragment', 'videoDeliveryResponseResult', 'progressive_urls', 'metadata', 'item', 'data', 'videoPlayerController', 'playerOrigin']) {
+        if (obj[k] && typeof obj[k] === 'object') {
+          scanObj(obj[k], depth + 1);
+        }
+      }
+    };
+
+    let fiber = videoEl[fiberKey];
+    for (let hop = 0; hop < 30 && fiber; hop++) {
+      if (fiber.memoizedProps) scanObj(fiber.memoizedProps, 0);
+      if (result.url && result.thumbUrl && result.videoId) break;
+      fiber = fiber.return;
+    }
+    return result;
+  }
+
+  let lastFbStoryPath = location.pathname;
+  let lastFbStoryNavPerf = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
+  if (IS_FACEBOOK && typeof history !== 'undefined' && history.pushState) {
+    const trackNav = () => {
+      if (location.pathname !== lastFbStoryPath) {
+        lastFbStoryPath = location.pathname;
+        lastFbStoryNavPerf = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
+      }
+    };
+    const origPush = history.pushState;
+    history.pushState = function () {
+      const ret = origPush.apply(this, arguments);
+      trackNav();
+      return ret;
+    };
+    const origReplace = history.replaceState;
+    history.replaceState = function () {
+      const ret = origReplace.apply(this, arguments);
+      trackNav();
+      return ret;
+    };
+    window.addEventListener('popstate', trackNav);
+  }
+
   if (IS_FACEBOOK) {
     window.addEventListener('__sdm_query_fb_story', () => {
       try {
@@ -304,35 +438,60 @@
           const parsed = JSON.parse(root.dataset.sdmFbHints || '[]');
           if (Array.isArray(parsed)) hints = parsed.filter((h) => typeof h === 'string' && h.length >= 6);
         } catch (_) { /* ignore */ }
+
+        // Pass 0: read the exact active <video> element's React Fiber props first!
+        // This directly identifies the currently playing story video and never picks
+        // a previously watched Feed/Reel/earlier story video.
+        const activeVid = findActiveVideoInMainWorld();
+        const fiberInfo = extractFbFromReactFiber(activeVid);
+        if (fiberInfo.url) {
+          root.dataset.sdmFbUrl = fiberInfo.url;
+          if (fiberInfo.audioUrl) root.dataset.sdmFbAudioUrl = fiberInfo.audioUrl;
+          else delete root.dataset.sdmFbAudioUrl;
+          if (fiberInfo.thumbUrl) root.dataset.sdmFbThumbUrl = fiberInfo.thumbUrl;
+          else delete root.dataset.sdmFbThumbUrl;
+          return;
+        }
+        if (fiberInfo.videoId) {
+          hints = [fiberInfo.videoId].concat(hints.filter((h) => h !== fiberInfo.videoId));
+        }
+
         const sources = fbGraphqlPayloads.slice();
         for (const sc of document.querySelectorAll('script[type="application/json"], script:not([src])')) {
           const t = sc.textContent || '';
           if (t.length >= 100 && t.includes('fbcdn.net')) sources.push(t);
         }
-        // First pass: look strictly inside the exact story object matching the active story ID.
+        // Pass 1: look strictly inside the exact story/video object matching fiber videoId or story ID.
         const matched = queryFbStoryFromSources(hints, sources);
         if (matched && matched.url) {
           root.dataset.sdmFbUrl = matched.url;
           if (matched.audioUrl) root.dataset.sdmFbAudioUrl = matched.audioUrl;
           else delete root.dataset.sdmFbAudioUrl;
-          if (matched.thumbUrl) root.dataset.sdmFbThumbUrl = matched.thumbUrl;
+          const thumb = matched.thumbUrl || fiberInfo.thumbUrl;
+          if (thumb) root.dataset.sdmFbThumbUrl = thumb;
           else delete root.dataset.sdmFbThumbUrl;
           return;
         }
-        // Second pass: check the most recent fbcdn.net video resource loaded in Performance API
-        // and pair its matching audio track via efg.video_id when DASH-only.
+        // Pass 2: check Performance API resources — STRICTLY matching fiberInfo.videoId when known,
+        // or only resources loaded after switching to the current story (never older watched videos!).
         if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
           const entries = performance.getEntriesByType('resource') || [];
           let pickedVideo = null;
           const audioByVid = new Map();
           for (let i = entries.length - 1; i >= 0; i--) {
-            const name = entries[i] && entries[i].name;
+            const entry = entries[i];
+            const name = entry && entry.name;
             if (!name || !name.includes('fbcdn.net')) continue;
             if (!/\.mp4(?:[?#]|$)/i.test(name) && !name.includes('/o1/v/')) continue;
             const info = decodeEfgInfo(name);
             const clean = stripFbRange(name);
             if (info.isAudio) {
               if (info.videoId && !audioByVid.has(info.videoId)) audioByVid.set(info.videoId, clean);
+              continue;
+            }
+            if (fiberInfo.videoId) {
+              if (info.videoId !== fiberInfo.videoId) continue;
+            } else if (lastFbStoryNavPerf > 0 && typeof entry.startTime === 'number' && entry.startTime < lastFbStoryNavPerf - 1500) {
               continue;
             }
             if (!pickedVideo) {
@@ -344,6 +503,8 @@
             const matchedAudio = pickedVideo.videoId ? audioByVid.get(pickedVideo.videoId) : '';
             if (matchedAudio) root.dataset.sdmFbAudioUrl = matchedAudio;
             else delete root.dataset.sdmFbAudioUrl;
+            if (fiberInfo.thumbUrl) root.dataset.sdmFbThumbUrl = fiberInfo.thumbUrl;
+            else delete root.dataset.sdmFbThumbUrl;
             return;
           }
         }

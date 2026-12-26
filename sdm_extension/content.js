@@ -286,28 +286,35 @@
 
     function decodeFacebookStoryHints() {
       const specificNums = [];
-      const otherHints = [];
+      const storySegs = [];
+      const bucketSegs = [];
       const segs = location.pathname.split('/').filter(Boolean);
+      // `/stories/<bucketId>/<storyBase64Id>/`: only fall back to `<bucketId>` when
+      // there is no specific story segment, otherwise `<bucketId>` can match an earlier
+      // story from the same person's bucket.
+      const hasStorySeg = segs.length >= 3 && segs[2].length >= 6;
       for (let i = segs.length - 1; i >= 1; i--) {
         let seg = segs[i];
         try { seg = decodeURIComponent(seg); } catch (_) { /* ignore */ }
-        if (seg.length >= 6) {
-          otherHints.push(seg);
-          try {
-            const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
-            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-            const decoded = atob(padded);
-            // Facebook story base64 decodes like `S:_I<userId>:<storyId>` — the LAST
-            // numeric ID identifies the specific story, whereas the first is the user bucket.
-            const nums = decoded.match(/\d{10,22}/g) || [];
-            for (let j = nums.length - 1; j >= 0; j--) {
-              if (j === nums.length - 1) specificNums.push(nums[j]);
-              else otherHints.push(nums[j]);
-            }
-          } catch (_) { /* ignore */ }
+        if (seg.length < 6) continue;
+        const isBucket = hasStorySeg && i === 1;
+        if (isBucket) {
+          bucketSegs.push(seg);
+          continue;
         }
+        storySegs.push(seg);
+        try {
+          const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
+          const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+          const decoded = atob(padded);
+          const nums = decoded.match(/\d{10,22}/g) || [];
+          for (let j = nums.length - 1; j >= 0; j--) {
+            if (j === nums.length - 1) specificNums.push(nums[j]);
+            else storySegs.push(nums[j]);
+          }
+        } catch (_) { /* ignore */ }
       }
-      return Array.from(new Set(specificNums.concat(otherHints)));
+      return Array.from(new Set(specificNums.concat(storySegs).concat(hasStorySeg ? [] : bucketSegs)));
     }
 
     function extractFacebookStoryMedia(videoEl) {

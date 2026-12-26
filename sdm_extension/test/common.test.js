@@ -1380,3 +1380,68 @@ test('sniffer.js and background.js extract exact Instagram Story video, thumbnai
   assert.equal(last.headers['X-SDM-Page-Title'], 'parbatpandey.1 Story');
   assert.equal(last.headers['X-SDM-Page-Thumbnail'], 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg');
 });
+
+test('sniffer.js reads active Facebook Story <video> React Fiber videoID so previously watched videos are never returned', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
+
+  const listeners = {};
+  const dataset = {};
+  const oldEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_h264_720p', video_id: 1111111111111111 })).toString('base64');
+  const curVidEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_h264_1080p', video_id: 2222222222222222 })).toString('base64');
+  const curAudEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_heaac_audio', video_id: 2222222222222222 })).toString('base64');
+
+  const activeVideoEl = {
+    paused: false,
+    currentTime: 2.5,
+    getBoundingClientRect: () => ({ left: 400, right: 800, top: 60, bottom: 760, width: 400, height: 700 }),
+    __reactFiber$abc: {
+      memoizedProps: {},
+      return: {
+        memoizedProps: {
+          videoID: '2222222222222222',
+          preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/cur_story_thumb.jpg' } },
+        },
+        return: null,
+      },
+    },
+  };
+
+  const sandbox = {
+    URL,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextDecoder,
+    Uint8Array,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { href: 'https://www.facebook.com/stories/999/UzpfSVNDOjIyMg==/', hostname: 'www.facebook.com', pathname: '/stories/999/UzpfSVNDOjIyMg==/' },
+    performance: {
+      now: () => 10000,
+      getEntriesByType: () => [
+        // Current story loaded earlier when tray buffered, THEN user watched another video or vice-versa
+        { name: `https://video.fbcdn.net/v/cur_video.mp4?efg=${encodeURIComponent(curVidEfg)}&bytestart=0&byteend=90000`, startTime: 5000 },
+        { name: `https://video.fbcdn.net/v/cur_audio.mp4?efg=${encodeURIComponent(curAudEfg)}&bytestart=0&byteend=40000`, startTime: 5010 },
+        // Another video loaded AFTERWARDS (e.g. pre-buffered next story or previously watched feed chunk)
+        { name: `https://video.fbcdn.net/v/other_video.mp4?efg=${encodeURIComponent(oldEfg)}&bytestart=0&byteend=90000`, startTime: 9000 },
+      ],
+    },
+    document: {
+      contentType: 'text/html',
+      documentElement: { dataset },
+      querySelectorAll: (sel) => (sel === 'video' ? [activeVideoEl] : []),
+    },
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    postMessage: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  dataset.sdmFbHints = JSON.stringify(['UzpfSVNDOjIyMg==']);
+  listeners['__sdm_query_fb_story']();
+
+  assert.equal(dataset.sdmFbUrl, `https://video.fbcdn.net/v/cur_video.mp4?efg=${encodeURIComponent(curVidEfg)}`);
+  assert.equal(dataset.sdmFbAudioUrl, `https://video.fbcdn.net/v/cur_audio.mp4?efg=${encodeURIComponent(curAudEfg)}`);
+  assert.equal(dataset.sdmFbThumbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/v/cur_story_thumb.jpg');
+});
