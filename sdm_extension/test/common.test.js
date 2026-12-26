@@ -1108,3 +1108,69 @@ test('Facebook feed/stories badge shows 1 instead of 25 preloaded DASH/audio str
   msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/720.txt', kind: 'HLS', isMaster: false }, { tab: { id: 61 } }, () => {});
   assert.deepEqual(badges.at(-1), { tabId: 61, text: '1' });
 });
+
+test('Facebook Story pairs matching efg.video_id audio track via X-SDM-Audio-Url header', async () => {
+  const { calls, chrome } = load({ reply: { ok: true } });
+  const actionState = { clicked: [] };
+  const webListeners = [];
+  chrome.runtime.onMessage = { addListener: () => {} };
+  chrome.runtime.onInstalled = { addListener: () => {} };
+  chrome.runtime.onStartup = { addListener: () => {} };
+  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
+  chrome.downloads.onCreated = { addListener: () => {} };
+  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onActivated: { addListener: () => {} },
+    sendMessage: (_tabId, _msg, cb) => cb({ url: '', audioUrl: '', title: 'Friend Story' }),
+  };
+  chrome.action = {
+    setPopup: () => {},
+    setTitle: () => {},
+    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setImmediate(r));
+
+  const audioEfg = Buffer.from('{"vencode_tag":"dash_ln_heaac_vbr3_audio","video_id":9988776655443322}').toString('base64');
+  const videoEfg = Buffer.from('{"vencode_tag":"dash_r2eve_h264_720p","video_id":9988776655443322}').toString('base64');
+
+  webListeners[0]({
+    tabId: 96,
+    statusCode: 206,
+    type: 'xmlhttprequest',
+    url: `https://video.fbcdn.net/v/story-audio.mp4?efg=${encodeURIComponent(audioEfg)}&bytestart=0&byteend=80000`,
+    initiator: 'https://www.facebook.com',
+    responseHeaders: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Length', value: '80001' },
+    ],
+  });
+  webListeners[0]({
+    tabId: 96,
+    statusCode: 206,
+    type: 'xmlhttprequest',
+    url: `https://video.fbcdn.net/v/story-video.mp4?efg=${encodeURIComponent(videoEfg)}&bytestart=0&byteend=200000`,
+    initiator: 'https://www.facebook.com',
+    responseHeaders: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Length', value: '200001' },
+    ],
+  });
+
+  actionState.clicked[0]({ id: 96, url: 'https://www.facebook.com/stories/111/222/', title: '(2) Facebook', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const last = calls.native.at(-1).msg;
+  assert.equal(last.open_dialog, true);
+  assert.equal(last.url, `https://video.fbcdn.net/v/story-video.mp4?efg=${encodeURIComponent(videoEfg)}`);
+  assert.equal(
+    last.headers['X-SDM-Audio-Url'],
+    `https://video.fbcdn.net/v/story-audio.mp4?efg=${encodeURIComponent(audioEfg)}`
+  );
+  assert.equal(last.headers['X-SDM-Page-Title'], 'Friend Story');
+});

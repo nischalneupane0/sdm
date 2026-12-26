@@ -275,26 +275,53 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     }
   }
 
-  function isFbcdnAudioTrack(url) {
+  function parseFbcdnEfg(url) {
     try {
       const u = new URL(url);
       const host = u.hostname.toLowerCase();
-      if (!host.endsWith('.fbcdn.net') && !host.endsWith('.cdninstagram.com')) return false;
+      if (!host.endsWith('.fbcdn.net') && !host.endsWith('.cdninstagram.com')) {
+        return { isAudio: false, videoId: '' };
+      }
       const efg = u.searchParams.get('efg');
-      if (!efg || typeof atob !== 'function') return false;
-      const decoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/'));
+      if (!efg || typeof atob !== 'function') return { isAudio: false, videoId: '' };
+      const b64 = efg.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const decoded = atob(padded);
       let tag = '';
+      let videoId = '';
       try {
         const parsed = JSON.parse(decoded);
         if (parsed && typeof parsed.vencode_tag === 'string') tag = parsed.vencode_tag;
+        if (parsed && parsed.video_id != null) videoId = String(parsed.video_id);
       } catch (_) {
-        tag = decoded.replace(/"video_id"\s*:\s*\d+/gi, '');
+        const vm = decoded.match(/"video_id"\s*:\s*"?(\d+)"?/i);
+        if (vm && vm[1]) videoId = vm[1];
+        tag = decoded.replace(/"video_id"\s*:\s*"?\d+"?/gi, '');
       }
-      if (!tag) tag = decoded.replace(/"video_id"\s*:\s*\d+/gi, '');
-      return /(?:audio|heaac|aac|opus)/i.test(tag) && !/(?:h264|avc1|vp9|av01|hevc|hvc1|progressive)/i.test(tag);
+      if (!tag) tag = decoded.replace(/"video_id"\s*:\s*"?\d+"?/gi, '');
+      const isAudio = /(?:audio|heaac|aac|opus)/i.test(tag) && !/(?:h264|avc1|vp9|av01|hevc|hvc1|progressive)/i.test(tag);
+      return { isAudio, videoId };
     } catch (_) {
-      return false;
+      return { isAudio: false, videoId: '' };
     }
+  }
+
+  function isFbcdnAudioTrack(url) {
+    return parseFbcdnEfg(url).isAudio;
+  }
+
+  function findPairedAudioUrl(tabId, videoUrl) {
+    const { isAudio, videoId } = parseFbcdnEfg(videoUrl);
+    if (isAudio || !videoId) return '';
+    const map = tabMedia.get(tabId);
+    if (!map) return '';
+    let bestAudio = null;
+    for (const item of map.values()) {
+      if (!item || !item.isAudio || !item.url || item.url === videoUrl) continue;
+      if (parseFbcdnEfg(item.url).videoId !== videoId) continue;
+      if (!bestAudio || (item.size || 0) > (bestAudio.size || 0)) bestAudio = item;
+    }
+    return bestAudio ? bestAudio.url : '';
   }
 
   function classifyMedia(url, contentType, contentLength, wasRangeChunk) {
@@ -691,7 +718,10 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
           return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });
         }
         if (pageVideo && pageVideo.url && V.isCapturableUrl(pageVideo.url)) {
-          return V.openInSdm(pageVideo.url, { incognito, referrer: tab.url, pageTitle: resolvedTitle, pageThumbnail });
+          const audioUrl = (pageVideo.audioUrl && V.isCapturableUrl(pageVideo.audioUrl))
+            ? pageVideo.audioUrl
+            : findPairedAudioUrl(tab.id, pageVideo.url);
+          return V.openInSdm(pageVideo.url, { incognito, referrer: tab.url, pageTitle: resolvedTitle, pageThumbnail, audioUrl });
         }
         if (best && V.isCapturableUrl(best.url)) {
           if (/tiktok\.com/i.test(tab.url)) {
@@ -705,11 +735,13 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
               });
             }
           }
+          const audioUrl = !best.isProgressive ? findPairedAudioUrl(tab.id, best.url) : '';
           return V.openInSdm(best.url, {
             incognito,
             referrer: best.initiator || tab.url,
             pageTitle: resolvedTitle,
             pageThumbnail,
+            audioUrl,
           });
         }
         return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });

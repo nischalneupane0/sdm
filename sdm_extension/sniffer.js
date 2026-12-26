@@ -81,14 +81,116 @@
     return out;
   }
 
+  function decodeEfgInfo(url) {
+    try {
+      const u = new URL(url);
+      const efg = u.searchParams.get('efg') || '';
+      if (!efg || typeof atob !== 'function') return { isAudio: false, videoId: '' };
+      const b64 = efg.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const dec = atob(padded);
+      let tag = '';
+      let videoId = '';
+      try {
+        const parsed = JSON.parse(dec);
+        if (parsed && typeof parsed.vencode_tag === 'string') tag = parsed.vencode_tag;
+        if (parsed && parsed.video_id != null) videoId = String(parsed.video_id);
+      } catch (_) {
+        const vm = dec.match(/"video_id"\s*:\s*"?(\d+)"?/i);
+        if (vm && vm[1]) videoId = vm[1];
+        tag = dec.replace(/"video_id"\s*:\s*"?\d+"?/gi, '');
+      }
+      if (!tag) tag = dec.replace(/"video_id"\s*:\s*"?\d+"?/gi, '');
+      const isAudio = /(?:audio|heaac|aac|opus)/i.test(tag) && !/(?:h264|avc1|vp9|av01|hevc|hvc1|progressive)/i.test(tag);
+      return { isAudio, videoId };
+    } catch (_) {
+      return { isAudio: false, videoId: '' };
+    }
+  }
+
+  function stripFbRange(raw) {
+    try {
+      const u = new URL(raw);
+      u.searchParams.delete('bytestart');
+      u.searchParams.delete('byteend');
+      return u.href;
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  function unescapeDashXml(raw) {
+    return String(raw || '')
+      .replace(/\\"/g, '"')
+      .replace(/\\\//g, '/')
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '')
+      .replace(/\\t/g, ' ')
+      .replace(/\\u003[cC]/g, '<')
+      .replace(/\\u003[eE]/g, '>')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\u0025/gi, '%')
+      .replace(/&amp;/g, '&');
+  }
+
+  function extractDashPairFromSlice(text, startPos, maxLen) {
+    const slice = text.slice(startPos, startPos + maxLen);
+    const key = '"dash_manifest":"';
+    const idx = slice.indexOf(key);
+    if (idx === -1) return null;
+    const start = idx + key.length;
+    // Scan until unescaped closing quote of the JSON string value.
+    let end = start;
+    while (end < slice.length && end - start < 40000) {
+      const ch = slice[end];
+      if (ch === '\\') {
+        end += 2;
+        continue;
+      }
+      if (ch === '"') break;
+      end++;
+    }
+    if (end <= start || end >= slice.length) return null;
+    const xml = unescapeDashXml(slice.slice(start, end));
+    if (!xml.includes('<BaseURL>') || !xml.includes('fbcdn.net')) return null;
+
+    let bestVideo = null;
+    let bestAudio = null;
+    const repRe = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/gi;
+    let m;
+    while ((m = repRe.exec(xml)) !== null) {
+      const attrs = m[1] || '';
+      const body = m[2] || '';
+      const baseMatch = body.match(/<BaseURL[^>]*>([\s\S]*?)<\/BaseURL>/i);
+      if (!baseMatch || !baseMatch[1]) continue;
+      const u = normalizeUrl(stripFbRange(baseMatch[1].trim()));
+      if (!u || !u.includes('fbcdn.net')) continue;
+      const bw = parseInt((attrs.match(/\bbandwidth="(\d+)"/i) || [])[1] || '0', 10) || 0;
+      const height = parseInt((attrs.match(/\bheight="(\d+)"/i) || [])[1] || '0', 10) || 0;
+      const mime = ((attrs.match(/\bmimeType="([^"]+)"/i) || [])[1] || '').toLowerCase();
+      const codecs = ((attrs.match(/\bcodecs="([^"]+)"/i) || [])[1] || '').toLowerCase();
+      const efgInfo = decodeEfgInfo(u);
+      const isAudio = mime.startsWith('audio/')
+        || (!mime.startsWith('video/') && height === 0 && (efgInfo.isAudio || /^(?:mp4a|opus|ac-?3|ec-?3)/i.test(codecs)));
+      if (isAudio) {
+        if (!bestAudio || bw > bestAudio.bw) bestAudio = { url: u, bw };
+      } else {
+        const score = height * 1000000 + bw;
+        if (!bestVideo || score > bestVideo.score) bestVideo = { url: u, score };
+      }
+    }
+    if (!bestVideo) return null;
+    return { url: bestVideo.url, audioUrl: bestAudio ? bestAudio.url : '' };
+  }
+
   function inspectFacebookGraphql(text) {
     if (!IS_FACEBOOK || !text || !text.includes('fbcdn.net')) return;
-    const hasVideoField = FB_URL_KEYS.some((k) => text.includes(k));
+    const hasVideoField = FB_URL_KEYS.some((k) => text.includes(k)) || text.includes('"dash_manifest":"');
     if (!hasVideoField) return;
     // Retain recent GraphQL video payloads in memory so SPA navigation across
-    // pre-fetched Facebook Stories (#1 -> #9) never loses the story's MP4 URL.
+    // pre-fetched Facebook Stories (#1 -> #9) never loses the story's MP4/DASH URL.
     fbGraphqlPayloads.unshift(text);
-    if (fbGraphqlPayloads.length > 12) fbGraphqlPayloads.pop();
+    if (fbGraphqlPayloads.length > 20) fbGraphqlPayloads.pop();
 
     const found = extractFbUrlsFromSlice(text, 0, Math.min(text.length, 400000));
     found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
@@ -112,7 +214,7 @@
           const t = sc.textContent || '';
           if (t.length >= 100 && t.includes('fbcdn.net')) sources.push(t);
         }
-        // First pass: look near an exact story ID hint (base64 ID or decoded numeric ID).
+        // First pass: look near an exact story ID hint (specific story ID first, then bucket/base64).
         for (const hint of hints) {
           for (const txt of sources) {
             let searchFrom = 0;
@@ -121,42 +223,61 @@
               if (hit === -1) break;
               searchFrom = hit + hint.length;
               const start = Math.max(0, hit - 4000);
-              const found = extractFbUrlsFromSlice(txt, start, 24000);
+              // Prefer HD progressive MP4 (already muxed with audio); fall back to paired DASH video+audio.
+              const found = extractFbUrlsFromSlice(txt, start, 28000);
               if (found.length > 0) {
                 found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
+                if (found[0].isHd) {
+                  root.dataset.sdmFbUrl = found[0].url;
+                  delete root.dataset.sdmFbAudioUrl;
+                  return;
+                }
+                const dash = extractDashPairFromSlice(txt, start, 48000);
+                if (dash && dash.url && dash.audioUrl) {
+                  root.dataset.sdmFbUrl = dash.url;
+                  root.dataset.sdmFbAudioUrl = dash.audioUrl;
+                  return;
+                }
                 root.dataset.sdmFbUrl = found[0].url;
+                delete root.dataset.sdmFbAudioUrl;
+                return;
+              }
+              const dash = extractDashPairFromSlice(txt, start, 48000);
+              if (dash && dash.url) {
+                root.dataset.sdmFbUrl = dash.url;
+                if (dash.audioUrl) root.dataset.sdmFbAudioUrl = dash.audioUrl;
+                else delete root.dataset.sdmFbAudioUrl;
                 return;
               }
             }
           }
         }
-        // Second pass: check the most recent fbcdn.net video resource loaded in Performance API.
+        // Second pass: check the most recent fbcdn.net video resource loaded in Performance API
+        // and pair its matching audio track via efg.video_id when DASH-only.
         if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
           const entries = performance.getEntriesByType('resource') || [];
+          let pickedVideo = null;
+          const audioByVid = new Map();
           for (let i = entries.length - 1; i >= 0; i--) {
             const name = entries[i] && entries[i].name;
             if (!name || !name.includes('fbcdn.net')) continue;
             if (!/\.mp4(?:[?#]|$)/i.test(name) && !name.includes('/o1/v/')) continue;
-            try {
-              const u = new URL(name);
-              const efg = u.searchParams.get('efg') || '';
-              if (efg) {
-                const dec = atob(efg.replace(/-/g, '+').replace(/_/g, '/'));
-                let tag = '';
-                try {
-                  const parsed = JSON.parse(dec);
-                  if (parsed && typeof parsed.vencode_tag === 'string') tag = parsed.vencode_tag;
-                } catch (_) {
-                  tag = dec.replace(/"video_id"\s*:\s*\d+/gi, '');
-                }
-                if (!tag) tag = dec.replace(/"video_id"\s*:\s*\d+/gi, '');
-                if (/(?:audio|heaac|aac|opus)/i.test(tag) && !/(?:h264|avc1|vp9|av01|hevc|hvc1|progressive)/i.test(tag)) continue;
-              }
-              u.searchParams.delete('bytestart');
-              u.searchParams.delete('byteend');
-              root.dataset.sdmFbUrl = u.href;
-              return;
-            } catch (_) { /* ignore */ }
+            const info = decodeEfgInfo(name);
+            const clean = stripFbRange(name);
+            if (info.isAudio) {
+              if (info.videoId && !audioByVid.has(info.videoId)) audioByVid.set(info.videoId, clean);
+              continue;
+            }
+            if (!pickedVideo) {
+              pickedVideo = { url: clean, videoId: info.videoId };
+            }
+          }
+          if (pickedVideo) {
+            root.dataset.sdmFbUrl = pickedVideo.url;
+            const matchedAudio = pickedVideo.videoId ? audioByVid.get(pickedVideo.videoId) : '';
+            if (matchedAudio) root.dataset.sdmFbAudioUrl = matchedAudio;
+            else delete root.dataset.sdmFbAudioUrl;
+            return;
           }
         }
       } catch (_) { /* ignore */ }

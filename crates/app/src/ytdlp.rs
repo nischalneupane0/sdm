@@ -3523,11 +3523,93 @@ fn split_hls_codecs(raw: &str) -> (Option<String>, Option<String>) {
 fn headers_json_map(headers: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for (k, v) in headers {
-        if !k.trim().is_empty() && !v.trim().is_empty() {
+        if !k.trim().is_empty() && !v.trim().is_empty() && !k.to_ascii_lowercase().starts_with("x-sdm-") {
             map.insert(k.clone(), serde_json::Value::String(v.clone()));
         }
     }
     map
+}
+
+fn paired_audio_url_header(headers: &[(String, String)]) -> Option<String> {
+    headers.iter().find_map(|(k, v)| {
+        if k.eq_ignore_ascii_case("x-sdm-audio-url") {
+            let trimmed = v.trim();
+            (trimmed.starts_with("http://") || trimmed.starts_with("https://")).then(|| trimmed.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn build_direct_media_inspection(
+    orig_url: &str,
+    final_url: &str,
+    content_type: &str,
+    content_len: Option<u64>,
+    paired_audio: Option<(&str, Option<u64>)>,
+    headers: &[(String, String)],
+) -> Option<VideoInspection> {
+    let (ext, is_audio) = direct_media_ext(content_type, final_url);
+    let hdr_obj = headers_json_map(headers);
+    let mut formats = Vec::new();
+    if !is_audio && let Some((audio_url, audio_len)) = paired_audio {
+        let mut vf = serde_json::json!({
+            "format_id": "direct-video-0",
+            "url": final_url,
+            "ext": ext,
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "none",
+        });
+        if let Some(sz) = content_len {
+            vf["filesize"] = serde_json::json!(sz);
+        }
+        if !hdr_obj.is_empty() {
+            vf["http_headers"] = serde_json::Value::Object(hdr_obj.clone());
+        }
+        let mut af = serde_json::json!({
+            "format_id": "direct-audio-0",
+            "url": audio_url,
+            "ext": "m4a",
+            "protocol": "https",
+            "vcodec": "none",
+            "acodec": "mp4a.40.2",
+        });
+        if let Some(asz) = audio_len {
+            af["filesize"] = serde_json::json!(asz);
+        }
+        if !hdr_obj.is_empty() {
+            af["http_headers"] = serde_json::Value::Object(hdr_obj);
+        }
+        formats.push(vf);
+        formats.push(af);
+    } else {
+        let mut f = serde_json::json!({
+            "format_id": "direct-0",
+            "url": final_url,
+            "ext": ext,
+            "protocol": "https",
+            "vcodec": if is_audio { "none" } else { "avc1" },
+            "acodec": "mp4a.40.2",
+        });
+        if let Some(sz) = content_len {
+            f["filesize"] = serde_json::json!(sz);
+        }
+        if !hdr_obj.is_empty() {
+            f["http_headers"] = serde_json::Value::Object(hdr_obj);
+        }
+        formats.push(f);
+    }
+    let stem = engine::name_from_url(orig_url);
+    let extract = serde_json::json!({
+        "id": stem,
+        "title": stem,
+        "extractor_key": "Direct",
+        "formats": formats,
+    });
+    let raw_json = serde_json::to_vec(&extract).ok()?;
+    let info = parse_inspection(orig_url, &raw_json).ok()?;
+    (!info.qualities.is_empty()).then_some(info)
 }
 
 fn parse_hls_inspection(
@@ -3756,7 +3838,13 @@ async fn direct_media_fast_inspect(
     if is_html_platform_host(url) || cancel.is_cancelled() {
         return None;
     }
-    let req_headers = engine::header_map(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let paired_audio_url = paired_audio_url_header(headers);
+    let req_headers = engine::header_map(
+        headers
+            .iter()
+            .filter(|(k, _)| !k.to_ascii_lowercase().starts_with("x-sdm-"))
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
     let mut req = client.get(url).headers(req_headers.clone());
     if !req_headers.contains_key("user-agent") {
         req = req.header("user-agent", PREVIEW_UA);
@@ -3782,34 +3870,18 @@ async fn direct_media_fast_inspect(
         .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
         .filter(|&n| n > 0);
 
-    // Direct video/audio file (e.g. progressive MP4): inspect from headers without downloading body.
+    // Direct video/audio file (e.g. progressive MP4 or DASH Facebook Story video+audio):
+    // inspect from headers without downloading the body.
     if (ct.starts_with("video/") || ct.starts_with("audio/")) && !ct.contains("mpegurl") {
-        let (ext, is_audio) = direct_media_ext(&ct, &final_url);
-        let hdr_obj = headers_json_map(headers);
-        let mut f = serde_json::json!({
-            "format_id": "direct-0",
-            "url": final_url,
-            "ext": ext,
-            "protocol": "https",
-            "vcodec": if is_audio { "none" } else { "avc1" },
-            "acodec": "mp4a.40.2",
-        });
-        if let Some(sz) = content_len {
-            f["filesize"] = serde_json::json!(sz);
-        }
-        if !hdr_obj.is_empty() {
-            f["http_headers"] = serde_json::Value::Object(hdr_obj);
-        }
-        let stem = engine::name_from_url(url);
-        let extract = serde_json::json!({
-            "id": stem,
-            "title": stem,
-            "extractor_key": "Direct",
-            "formats": [f],
-        });
-        let raw_json = serde_json::to_vec(&extract).ok()?;
-        let info = parse_inspection(url, &raw_json).ok()?;
-        return (!info.qualities.is_empty()).then_some(info);
+        drop(resp);
+        let paired = match paired_audio_url.as_deref() {
+            Some(au) if !ct.starts_with("audio/") => {
+                let alen = fetch_http_exact_len(client, au, req_headers.clone(), cancel).await;
+                Some((au, alen))
+            }
+            _ => None,
+        };
+        return build_direct_media_inspection(url, &final_url, &ct, content_len, paired, headers);
     }
 
     // Never read full HTML pages, JSON APIs, or images here — let yt-dlp extract them.
@@ -9855,5 +9927,39 @@ level_720.txt
         assert_eq!(minfo.qualities.len(), 1);
         assert_eq!(minfo.duration_secs, Some(10.5));
         assert!(minfo.live_badge.is_empty());
+    }
+
+    #[test]
+    fn fast_direct_media_pairs_facebook_story_video_and_audio_tracks() {
+        let headers = vec![
+            ("Referer".to_string(), "https://www.facebook.com/stories/111/222/".to_string()),
+            ("X-SDM-Audio-Url".to_string(), "https://video.fbcdn.net/v/story-audio.mp4".to_string()),
+        ];
+        assert_eq!(
+            paired_audio_url_header(&headers).as_deref(),
+            Some("https://video.fbcdn.net/v/story-audio.mp4")
+        );
+        let info = build_direct_media_inspection(
+            "https://video.fbcdn.net/v/story-video.mp4",
+            "https://video.fbcdn.net/v/story-video.mp4",
+            "video/mp4",
+            Some(3_000_000),
+            Some(("https://video.fbcdn.net/v/story-audio.mp4", Some(400_000))),
+            &headers,
+        )
+        .expect("should build paired video+audio inspection");
+        let vid = info.qualities.iter().find(|q| !q.is_audio).expect("must have muxed video option");
+        let pre = vid.pre_extract.as_ref().expect("pre_extract populated");
+        assert_eq!(pre.tracks.len(), 2, "must pair video + audio tracks for ffmpeg mux");
+        assert_eq!(pre.tracks[0].url.as_deref(), Some("https://video.fbcdn.net/v/story-video.mp4"));
+        assert_eq!(pre.tracks[1].url.as_deref(), Some("https://video.fbcdn.net/v/story-audio.mp4"));
+        assert!(
+            pre.tracks[0]
+                .http_headers
+                .as_ref()
+                .is_none_or(|h| !h.keys().any(|k| k.eq_ignore_ascii_case("x-sdm-audio-url"))),
+            "internal X-SDM-* headers must be stripped before hitting CDN"
+        );
+        assert!(info.qualities.iter().any(|q| q.is_audio), "must also offer audio-only option");
     }
 }

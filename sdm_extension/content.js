@@ -285,26 +285,34 @@
     }
 
     function decodeFacebookStoryHints() {
-      const hints = [];
+      const specificNums = [];
+      const otherHints = [];
       const segs = location.pathname.split('/').filter(Boolean);
       for (let i = segs.length - 1; i >= 1; i--) {
         let seg = segs[i];
         try { seg = decodeURIComponent(seg); } catch (_) { /* ignore */ }
         if (seg.length >= 6) {
-          hints.push(seg);
+          otherHints.push(seg);
           try {
-            const decoded = atob(seg.replace(/-/g, '+').replace(/_/g, '/'));
-            const numMatch = decoded.match(/(\d{10,22})/);
-            if (numMatch && numMatch[1]) hints.push(numMatch[1]);
+            const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
+            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+            const decoded = atob(padded);
+            // Facebook story base64 decodes like `S:_I<userId>:<storyId>` — the LAST
+            // numeric ID identifies the specific story, whereas the first is the user bucket.
+            const nums = decoded.match(/\d{10,22}/g) || [];
+            for (let j = nums.length - 1; j >= 0; j--) {
+              if (j === nums.length - 1) specificNums.push(nums[j]);
+              else otherHints.push(nums[j]);
+            }
           } catch (_) { /* ignore */ }
         }
       }
-      return hints;
+      return Array.from(new Set(specificNums.concat(otherHints)));
     }
 
-    function extractFacebookStoryMp4(videoEl) {
+    function extractFacebookStoryMedia(videoEl) {
       for (const src of [videoEl && videoEl.currentSrc, videoEl && videoEl.src]) {
-        if (src && isCapturableUrl(src)) return src;
+        if (src && isCapturableUrl(src)) return { url: src, audioUrl: '' };
       }
       const hints = decodeFacebookStoryHints();
       // Synchronously query sniffer.js's retained GraphQL story payloads via shared DOM dataset
@@ -314,15 +322,20 @@
         if (root && root.dataset) {
           root.dataset.sdmFbHints = JSON.stringify(hints);
           delete root.dataset.sdmFbUrl;
+          delete root.dataset.sdmFbAudioUrl;
           window.dispatchEvent(new Event('__sdm_query_fb_story'));
           const foundUrl = root.dataset.sdmFbUrl || '';
+          const foundAudio = root.dataset.sdmFbAudioUrl || '';
           delete root.dataset.sdmFbHints;
           delete root.dataset.sdmFbUrl;
-          if (foundUrl && isCapturableUrl(foundUrl)) return foundUrl;
+          delete root.dataset.sdmFbAudioUrl;
+          if (foundUrl && isCapturableUrl(foundUrl)) {
+            return { url: foundUrl, audioUrl: isCapturableUrl(foundAudio) ? foundAudio : '' };
+          }
         }
       } catch (_) { /* ignore */ }
 
-      if (hints.length === 0) return '';
+      if (hints.length === 0) return { url: '', audioUrl: '' };
       const keys = ['"progressive_url":"', '"browser_native_hd_url":"', '"playable_url_quality_hd":"', '"browser_native_sd_url":"', '"playable_url":"'];
       const scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
       for (const hint of hints) {
@@ -337,17 +350,17 @@
             const end = txt.indexOf('"', start);
             if (end === -1 || end - start > 2500) continue;
             const raw = txt.slice(start, end).replace(/\\\//g, '/').replace(/\\u0025/gi, '%').replace(/\\u0026/gi, '&');
-            if (isCapturableUrl(raw)) return raw;
+            if (isCapturableUrl(raw)) return { url: raw, audioUrl: '' };
           }
         }
       }
-      return '';
+      return { url: '', audioUrl: '' };
     }
 
     function findPermalinkInContainer(videoEl) {
       const host = (location.hostname || '').toLowerCase();
       if (host.includes('facebook.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
-        return extractFacebookStoryMp4(videoEl);
+        return extractFacebookStoryMedia(videoEl);
       }
       if (!videoEl) return '';
       const container = findCardContainer(videoEl);
@@ -539,6 +552,18 @@
         }
       }
 
+      if (host.includes('facebook.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
+        // Prefer the story author's name from the story header over generic "Stories | Facebook".
+        const scope = (videoEl && videoEl.closest && videoEl.closest('[role="dialog"], [role="main"]')) || document;
+        const authorEl = scope.querySelector && scope.querySelector('h2 a, strong a, a[role="link"][href*="facebook.com/"] span, header a span');
+        if (authorEl && authorEl.textContent) {
+          const author = cleanTitle(authorEl.textContent);
+          if (author && !FB_UI_NOISE_RE.test(author) && author.length <= 50) {
+            return cleanTitle(author + ' Story');
+          }
+        }
+      }
+
       if (host.includes('facebook.com') && videoEl) {
         const fbTitle = findFacebookReelTitle(videoEl, container);
         if (fbTitle) return fbTitle;
@@ -580,10 +605,12 @@
       api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (!msg || msg.type !== 'sdm-get-page-video') return;
         const activeVideo = findActiveVideo();
-        const url = findPermalinkInContainer(activeVideo);
+        const found = findPermalinkInContainer(activeVideo);
+        const url = typeof found === 'string' ? found : (found && found.url) || '';
+        const audioUrl = (found && typeof found === 'object' && found.audioUrl) ? found.audioUrl : '';
         const title = findActiveVideoTitle(activeVideo);
         const thumbnail = findActiveVideoThumbnail(activeVideo);
-        sendResponse({ url: url || '', title: title || '', thumbnail: thumbnail || '' });
+        sendResponse({ url: url || '', audioUrl, title: title || '', thumbnail: thumbnail || '' });
       });
     }
   }

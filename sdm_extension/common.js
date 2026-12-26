@@ -384,6 +384,9 @@
     if (extra && extra.pageThumbnail && isCapturableUrl(extra.pageThumbnail)) {
       headers['X-SDM-Page-Thumbnail'] = String(extra.pageThumbnail).trim();
     }
+    if (extra && extra.audioUrl && isCapturableUrl(extra.audioUrl)) {
+      headers['X-SDM-Audio-Url'] = String(extra.audioUrl).trim();
+    }
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
@@ -636,6 +639,7 @@
       referrer: opts && opts.referrer,
       pageTitle: cleanedTitle || undefined,
       pageThumbnail: opts && opts.pageThumbnail ? String(opts.pageThumbnail).trim() : undefined,
+      audioUrl: opts && opts.audioUrl ? String(opts.audioUrl).trim() : undefined,
       openDialog: true,
       skipCookies: incognito || isTikTokUrl(url),
     });
