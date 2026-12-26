@@ -145,6 +145,37 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     }
   }
 
+  const SOCIAL_FEED_HOST_RE = /(?:^|\.)(?:facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|reddit\.com)$/i;
+
+  function isSocialFeedUrl(url) {
+    try {
+      return SOCIAL_FEED_HOST_RE.test(new URL(url).hostname.toLowerCase());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function badgeCountForTab(targetUrl, map, supported) {
+    if (supported || !map || map.size === 0) return 0;
+    // Social feeds/stories (Facebook, Instagram, TikTok, etc.) pre-fetch dozens of
+    // background DASH/audio chunks and upcoming posts, while clicking SDM opens
+    // the single active video on screen — show 1 instead of a misleading 25.
+    if (isSocialFeedUrl(targetUrl)) return 1;
+    const items = Array.from(map.values());
+    const nonAudio = items.filter((it) => !it.isAudio);
+    const pool = nonAudio.length > 0 ? nonAudio : items;
+    const masters = pool.filter((it) => it.isMaster);
+    if (masters.length > 0) return masters.length;
+    const streams = pool.filter((it) => it.isStream);
+    if (streams.length > 1) {
+      // Collapse a master + sub-level playlists from the same CDN host into 1 video.
+      const streamHosts = new Set(streams.map((it) => it.host || it.url));
+      const directCount = pool.length - streams.length;
+      return Math.max(1, streamHosts.size + directCount);
+    }
+    return pool.length;
+  }
+
   function updateMediaBadge(tabId) {
     if (!actionApi) return;
     const targetUrl = tabUrls.get(tabId) || '';
@@ -167,7 +198,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       return;
     }
     const supported = V.isSupportedVideoPage(targetUrl);
-    const count = (!supported && map) ? map.size : 0;
+    const count = badgeCountForTab(targetUrl, map, supported);
     const oneClick = supported || isFacebookStoryUrl(targetUrl) || hasMedia;
     if (!oneClick && !sessionMediaLoaded) {
       // Avoid downgrading a 1-click embedded-video tab (e.g. hdplay4u) back to
@@ -650,7 +681,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         }).catch(() => {});
         return;
       }
-      const isSocialFeed = /(?:facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|reddit\.com)/i.test(tab.url);
+      const isSocialFeed = isSocialFeedUrl(tab.url);
       const hasImmediateMedia = Boolean(getBestMedia(tab.id));
       const pageQueryBudget = (!isSocialFeed && hasImmediateMedia && fallbackTabTitle) ? 80 : 250;
       Promise.all([extractorsLoaded, queryPageVideo(tab.id, pageQueryBudget), getBestMediaAsync(tab.id)]).then(([, pageVideo, best]) => {

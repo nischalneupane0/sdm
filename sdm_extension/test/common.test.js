@@ -1054,3 +1054,57 @@ test('embedded video tab does not downgrade to popup.html while sessionMediaRead
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(actionState.popups.at(-1), { tabId: 55, popup: '' });
 });
+
+test('Facebook feed/stories badge shows 1 instead of 25 preloaded DASH/audio streams', async () => {
+  const { chrome } = load({ reply: { ok: true } });
+  const badges = [];
+  const webListeners = [];
+  const msgListeners = [];
+  chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
+  chrome.runtime.onInstalled = { addListener: () => {} };
+  chrome.runtime.onStartup = { addListener: () => {} };
+  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
+  chrome.downloads.onCreated = { addListener: () => {} };
+  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onActivated: { addListener: () => {} },
+  };
+  chrome.action = {
+    setPopup: () => {},
+    setTitle: () => {},
+    setBadgeText: (o) => badges.push(o),
+    setBadgeBackgroundColor: () => {},
+    setBadgeTextColor: () => {},
+    onClicked: { addListener: () => {} },
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setImmediate(r));
+
+  msgListeners[0]({ type: 'sdm-tab-url', url: 'https://www.facebook.com/' }, { tab: { id: 60 } }, () => {});
+  for (let i = 0; i < 25; i++) {
+    webListeners[0]({
+      tabId: 60,
+      statusCode: 200,
+      type: 'xmlhttprequest',
+      url: `https://video.fbcdn.net/v/stream_${i}.mp4`,
+      initiator: 'https://www.facebook.com',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '2000000' },
+      ],
+    });
+  }
+  assert.deepEqual(badges.at(-1), { tabId: 60, text: '1' });
+
+  // Embedded HLS player with 1 master + 3 level sub-playlists also shows 1 instead of 4.
+  msgListeners[0]({ type: 'sdm-tab-url', url: 'https://hdplay4u.net/watch/tt999' }, { tab: { id: 61 } }, () => {});
+  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/master.txt', kind: 'HLS', isMaster: true }, { tab: { id: 61 } }, () => {});
+  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/1080.txt', kind: 'HLS', isMaster: false }, { tab: { id: 61 } }, () => {});
+  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/720.txt', kind: 'HLS', isMaster: false }, { tab: { id: 61 } }, () => {});
+  assert.deepEqual(badges.at(-1), { tabId: 61, text: '1' });
+});
