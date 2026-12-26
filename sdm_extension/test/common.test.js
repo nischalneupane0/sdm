@@ -1174,3 +1174,70 @@ test('Facebook Story pairs matching efg.video_id audio track via X-SDM-Audio-Url
   );
   assert.equal(last.headers['X-SDM-Page-Title'], 'Friend Story');
 });
+
+test('sniffer.js picks the exact active Facebook Story URL and thumbnail without bleeding from previous story', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
+
+  const listeners = {};
+  const dataset = {};
+  const trayJson = JSON.stringify({
+    buckets: [
+      {
+        id: '111111111111111',
+        __typename: 'Story',
+        story: {
+          id: 'UzpfSVNDOjEwMDAwMDAwMDAwMDAwMQ==',
+          attachments: [{
+            media: {
+              id: '100000000000001',
+              preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/manish_thumb.jpg' } },
+              progressive_url: 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/manish_video.mp4',
+              quality: 'HD',
+            },
+          }],
+        },
+      },
+      {
+        id: '577155549409301',
+        __typename: 'Story',
+        story: {
+          id: 'UzpfSVNDOjExODIwODAyODE0NTU1NjY=',
+          attachments: [{
+            media: {
+              id: '1182080281455566',
+              preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/sushila_thumb.jpg' } },
+              progressive_url: 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/sushila_video.mp4',
+              quality: 'HD',
+            },
+          }],
+        },
+      },
+    ],
+  });
+
+  const sandbox = {
+    URL,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextDecoder,
+    Uint8Array,
+    location: { href: 'https://www.facebook.com/stories/577155549409301/UzpfSVNDOjExODIwODAyODE0NTU1NjY=/', hostname: 'www.facebook.com', pathname: '/stories/577155549409301/UzpfSVNDOjExODIwODAyODE0NTU1NjY=/' },
+    document: {
+      contentType: 'text/html',
+      documentElement: { dataset },
+      querySelectorAll: () => [{ textContent: trayJson }],
+    },
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    postMessage: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  dataset.sdmFbHints = JSON.stringify(['1182080281455566', 'UzpfSVNDOjExODIwODAyODE0NTU1NjY=', '577155549409301']);
+  listeners['__sdm_query_fb_story']();
+
+  assert.equal(dataset.sdmFbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/sushila_video.mp4');
+  assert.equal(dataset.sdmFbThumbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/v/sushila_thumb.jpg');
+});

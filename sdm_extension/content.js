@@ -349,14 +349,20 @@
         for (const sc of scripts) {
           const txt = sc.textContent || '';
           if (txt.length < 100 || !txt.includes('fbcdn.net') || !txt.includes(hint)) continue;
-          const pos = Math.max(0, txt.indexOf(hint) - 4000);
+          const hit = txt.indexOf(hint);
+          let end = Math.min(txt.length, hit + 32000);
+          for (const marker of ['"id":"Uzpf', '"__typename":"Story"']) {
+            const next = txt.indexOf(marker, hit + 120);
+            if (next !== -1 && next < end) end = next;
+          }
+          const slice = txt.slice(hit, end);
           for (const key of keys) {
-            const idx = txt.indexOf(key, pos);
+            const idx = slice.indexOf(key);
             if (idx === -1) continue;
             const start = idx + key.length;
-            const end = txt.indexOf('"', start);
-            if (end === -1 || end - start > 2500) continue;
-            const raw = txt.slice(start, end).replace(/\\\//g, '/').replace(/\\u0025/gi, '%').replace(/\\u0026/gi, '&');
+            const qEnd = slice.indexOf('"', start);
+            if (qEnd === -1 || qEnd - start > 2500) continue;
+            const raw = slice.slice(start, qEnd).replace(/\\\//g, '/').replace(/\\u0025/gi, '%').replace(/\\u0026/gi, '&');
             if (isCapturableUrl(raw)) return { url: raw, audioUrl: '', thumbnail: '' };
           }
         }
@@ -560,13 +566,37 @@
       }
 
       if (host.includes('facebook.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
-        // Prefer the story author's name from the story header over generic "Stories | Facebook".
-        const scope = (videoEl && videoEl.closest && videoEl.closest('[role="dialog"], [role="main"]')) || document;
-        const authorEl = scope.querySelector && scope.querySelector('h2 a, strong a, a[role="link"][href*="facebook.com/"] span, header a span');
-        if (authorEl && authorEl.textContent) {
-          const author = cleanTitle(authorEl.textContent);
-          if (author && !FB_UI_NOISE_RE.test(author) && author.length <= 50) {
-            return cleanTitle(author + ' Story');
+        // 1) Look for the author name overlaid at the top of the active story card (NOT the left sidebar!).
+        if (videoEl && typeof videoEl.getBoundingClientRect === 'function') {
+          const vr = videoEl.getBoundingClientRect();
+          if (vr.width >= 120 && vr.height >= 120) {
+            for (const el of document.querySelectorAll('a[role="link"] span, h2 a, strong a, header a span')) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              if (r.left < vr.left - 60 || r.right > vr.right + 60) continue;
+              if (r.top < vr.top - 40 || r.top > vr.top + 140) continue;
+              const raw = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!raw || /^\d+\s*[smhdw]$/i.test(raw)) continue;
+              const author = cleanTitle(raw);
+              if (author && !FB_UI_NOISE_RE.test(author) && author.length >= 2 && author.length <= 50) {
+                return cleanTitle(author + ' Story');
+              }
+            }
+          }
+        }
+        // 2) Fallback: match the active story bucket ID in the left "All stories" tray.
+        const segs = location.pathname.split('/').filter(Boolean);
+        const bucketId = segs.length >= 2 ? segs[1] : '';
+        const activeLink = (bucketId && document.querySelector('a[href*="/stories/' + bucketId + '"]'))
+          || document.querySelector('[aria-current="page"]');
+        if (activeLink) {
+          for (const el of activeLink.querySelectorAll('span, strong')) {
+            const raw = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!raw || /^\d+\s*[smhdw]$/i.test(raw) || /^\d+\s+new/i.test(raw)) continue;
+            const author = cleanTitle(raw);
+            if (author && !FB_UI_NOISE_RE.test(author) && author.length >= 2 && author.length <= 50) {
+              return cleanTitle(author + ' Story');
+            }
           }
         }
       }

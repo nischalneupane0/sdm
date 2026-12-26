@@ -184,11 +184,11 @@
   }
 
   const FB_THUMB_PATTERNS = [
-    /"preferred_thumbnail"\s*:\s*\{[^{}]{0,260}"uri"\s*:\s*"([^"]+)"/i,
-    /"thumbnailImage"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
+    /"preferred_thumbnail"\s*:\s*\{[\s\S]{0,300}?"uri"\s*:\s*"([^"]+)"/i,
+    /"thumbnailImage"\s*:\s*\{[\s\S]{0,200}?"uri"\s*:\s*"([^"]+)"/i,
     /"first_frame_thumbnail"\s*:\s*"([^"]+)"/i,
-    /"preview_image"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
-    /"full_width_image"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
+    /"preview_image"\s*:\s*\{[\s\S]{0,200}?"uri"\s*:\s*"([^"]+)"/i,
+    /"full_width_image"\s*:\s*\{[\s\S]{0,200}?"uri"\s*:\s*"([^"]+)"/i,
   ];
 
   function extractFbThumbFromSlice(text, startPos, maxLen) {
@@ -211,11 +211,75 @@
     fbGraphqlPayloads.unshift(text);
     if (fbGraphqlPayloads.length > 20) fbGraphqlPayloads.pop();
 
-    const found = extractFbUrlsFromSlice(text, 0, Math.min(text.length, 400000));
-    found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
-    for (const item of found.slice(0, 4)) {
-      reportStream(item.url, 'MP4', false, { isProgressive: true, isHd: item.isHd });
+    // Do not push all pre-fetched Story Tray items (e.g. bucket_count=9) into tabMedia
+    // when browsing /stories/: those belong to other people's stories and would pollute fallback.
+    if (!location.pathname.toLowerCase().startsWith('/stories/')) {
+      const found = extractFbUrlsFromSlice(text, 0, Math.min(text.length, 400000));
+      found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
+      for (const item of found.slice(0, 4)) {
+        reportStream(item.url, 'MP4', false, { isProgressive: true, isHd: item.isHd });
+      }
     }
+  }
+
+  function findStoryBounds(txt, hit) {
+    const maxForward = Math.min(txt.length, hit + 40000);
+    // Stop at the start of the next story object so we never bleed into a neighbor story.
+    let end = maxForward;
+    for (const marker of ['"id":"Uzpf', '"__typename":"Story"']) {
+      const next = txt.indexOf(marker, hit + 120);
+      if (next !== -1 && next < end) end = next;
+    }
+    // Find the start of the current story object (at most 12 KB back) so a backward fallback
+    // also cannot cross into the previous person's story.
+    const minBack = Math.max(0, hit - 12000);
+    let start = minBack;
+    for (const marker of ['"id":"Uzpf', '"__typename":"Story"']) {
+      const prev = txt.lastIndexOf(marker, hit);
+      if (prev !== -1 && prev >= minBack && prev > start) start = prev;
+    }
+    return { start, end };
+  }
+
+  function queryFbStoryFromSources(hints, sources) {
+    for (const hint of hints) {
+      for (const txt of sources) {
+        let searchFrom = 0;
+        while (searchFrom < txt.length) {
+          const hit = txt.indexOf(hint, searchFrom);
+          if (hit === -1) break;
+          searchFrom = hit + hint.length;
+          const { start, end } = findStoryBounds(txt, hit);
+          // 1) Search strictly forward inside the current story first (id -> attachments -> media).
+          // 2) Only if nothing follows `hit`, search from the current story's own `start` boundary.
+          const ranges = [
+            [hit, end - hit],
+            [start, end - start],
+          ];
+          for (const [rStart, rLen] of ranges) {
+            if (rLen <= 0) continue;
+            const thumbUrl = extractFbThumbFromSlice(txt, rStart, rLen);
+            const found = extractFbUrlsFromSlice(txt, rStart, rLen);
+            if (found.length > 0) {
+              found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
+              if (found[0].isHd) {
+                return { url: found[0].url, audioUrl: '', thumbUrl };
+              }
+              const dash = extractDashPairFromSlice(txt, rStart, rLen);
+              if (dash && dash.url && dash.audioUrl) {
+                return { url: dash.url, audioUrl: dash.audioUrl, thumbUrl };
+              }
+              return { url: found[0].url, audioUrl: '', thumbUrl };
+            }
+            const dash = extractDashPairFromSlice(txt, rStart, rLen);
+            if (dash && dash.url) {
+              return { url: dash.url, audioUrl: dash.audioUrl || '', thumbUrl };
+            }
+          }
+        }
+      }
+    }
+    return null;
   }
 
   if (IS_FACEBOOK) {
@@ -233,52 +297,15 @@
           const t = sc.textContent || '';
           if (t.length >= 100 && t.includes('fbcdn.net')) sources.push(t);
         }
-        // First pass: look near an exact story ID hint (specific story ID first, then bucket/base64).
-        for (const hint of hints) {
-          for (const txt of sources) {
-            let searchFrom = 0;
-            while (searchFrom < txt.length) {
-              const hit = txt.indexOf(hint, searchFrom);
-              if (hit === -1) break;
-              searchFrom = hit + hint.length;
-              const start = Math.max(0, hit - 4000);
-              const thumbUrl = extractFbThumbFromSlice(txt, start, 36000);
-              const applyThumb = () => {
-                if (thumbUrl) root.dataset.sdmFbThumbUrl = thumbUrl;
-                else delete root.dataset.sdmFbThumbUrl;
-              };
-              // Prefer HD progressive MP4 (already muxed with audio); fall back to paired DASH video+audio.
-              const found = extractFbUrlsFromSlice(txt, start, 28000);
-              if (found.length > 0) {
-                found.sort((a, b) => Number(b.isHd) - Number(a.isHd));
-                if (found[0].isHd) {
-                  root.dataset.sdmFbUrl = found[0].url;
-                  delete root.dataset.sdmFbAudioUrl;
-                  applyThumb();
-                  return;
-                }
-                const dash = extractDashPairFromSlice(txt, start, 48000);
-                if (dash && dash.url && dash.audioUrl) {
-                  root.dataset.sdmFbUrl = dash.url;
-                  root.dataset.sdmFbAudioUrl = dash.audioUrl;
-                  applyThumb();
-                  return;
-                }
-                root.dataset.sdmFbUrl = found[0].url;
-                delete root.dataset.sdmFbAudioUrl;
-                applyThumb();
-                return;
-              }
-              const dash = extractDashPairFromSlice(txt, start, 48000);
-              if (dash && dash.url) {
-                root.dataset.sdmFbUrl = dash.url;
-                if (dash.audioUrl) root.dataset.sdmFbAudioUrl = dash.audioUrl;
-                else delete root.dataset.sdmFbAudioUrl;
-                applyThumb();
-                return;
-              }
-            }
-          }
+        // First pass: look strictly inside the exact story object matching the active story ID.
+        const matched = queryFbStoryFromSources(hints, sources);
+        if (matched && matched.url) {
+          root.dataset.sdmFbUrl = matched.url;
+          if (matched.audioUrl) root.dataset.sdmFbAudioUrl = matched.audioUrl;
+          else delete root.dataset.sdmFbAudioUrl;
+          if (matched.thumbUrl) root.dataset.sdmFbThumbUrl = matched.thumbUrl;
+          else delete root.dataset.sdmFbThumbUrl;
+          return;
         }
         // Second pass: check the most recent fbcdn.net video resource loaded in Performance API
         // and pair its matching audio track via efg.video_id when DASH-only.
