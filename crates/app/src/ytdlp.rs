@@ -7999,7 +7999,7 @@ mod tests {
         assert!(info.qualities[0].size.starts_with('~'));
         assert_eq!(info.qualities[1].format_expr, "137+140");
         assert_eq!(info.qualities[1].proto, "SDM");
-        assert!(info.qualities.iter().any(|q| q.label.starts_with("Audio only")));
+        assert!(info.qualities.iter().any(|q| q.is_audio && q.label.starts_with("Audio ·")));
         assert!(info.qualities.iter().all(|q| !q.size.contains("kbps")));
 
         // Only manual subtitles (`en`, `ja`) must appear — never `automatic_captions` (`fr`) or `live_chat`.
@@ -9309,7 +9309,7 @@ exit 1
         let exprs: Vec<&str> = info.qualities.iter().map(|q| q.format_expr.as_str()).collect();
         assert_eq!(exprs, vec!["616+140", "137+140", "248+140", "160+140", "140"]);
         assert_eq!(info.qualities[0].label, "1080p · Premium");
-        assert_eq!(info.qualities[4].label, "Audio only · AAC");
+        assert_eq!(info.qualities[4].label, "Audio · AAC");
     }
 
     #[test]
@@ -9331,7 +9331,7 @@ exit 1
         let info = parse_inspection("https://www.youtube.com/watch?v=uw", json.as_bytes()).unwrap();
         let labels: Vec<&str> = info.qualities.iter().map(|q| q.label.as_str()).collect();
         let details: Vec<&str> = info.qualities.iter().map(|q| q.detail.as_str()).collect();
-        assert_eq!(labels, vec!["2160p · VP9", "1440p · VP9", "1080p · H.264", "720p · H.264", "Audio only · Opus"]);
+        assert_eq!(labels, vec!["2160p · VP9", "1440p · VP9", "1080p · H.264", "720p · H.264", "Audio · Opus"]);
         assert!(details[0].starts_with("3840×1920"));
         assert!(details[1].starts_with("2560×1280"));
         assert!(details[2].starts_with("1920×960"));
