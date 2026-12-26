@@ -3415,6 +3415,437 @@ async fn youtube_fast_playlist_request(
     }
 }
 
+fn is_html_platform_host(url: &str) -> bool {
+    let Ok(parsed) = engine::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    const HTML_HOSTS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "facebook.com",
+        "fb.watch",
+        "instagram.com",
+        "tiktok.com",
+        "x.com",
+        "twitter.com",
+        "reddit.com",
+        "vimeo.com",
+        "twitch.tv",
+        "dailymotion.com",
+        "dai.ly",
+        "soundcloud.com",
+        "bandcamp.com",
+        "bilibili.com",
+        "b23.tv",
+        "rumble.com",
+        "kick.com",
+        "streamable.com",
+        "loom.com",
+        "odysee.com",
+    ];
+    HTML_HOSTS.iter().any(|h| host_matches(&host, h))
+}
+
+/// Parse an HLS attribute list (`KEY=VALUE,KEY2="quoted,value"`) into uppercase key -> unquoted value pairs.
+fn parse_hls_attrs(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = input[k_start..i].trim().to_ascii_uppercase();
+        i += 1; // skip '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let s = input[v_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            s
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            input[v_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+fn hls_attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn split_hls_codecs(raw: &str) -> (Option<String>, Option<String>) {
+    let mut vcodec = None;
+    let mut acodec = None;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let low = part.to_ascii_lowercase();
+        let is_audio = low.starts_with("mp4a")
+            || low.starts_with("ac-3")
+            || low.starts_with("ec-3")
+            || low.starts_with("opus")
+            || low.starts_with("vorbis")
+            || low.starts_with("flac")
+            || low.starts_with("alac");
+        if is_audio {
+            if acodec.is_none() {
+                acodec = Some(part.to_string());
+            }
+        } else if vcodec.is_none() {
+            vcodec = Some(part.to_string());
+        }
+    }
+    (vcodec, acodec)
+}
+
+fn headers_json_map(headers: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (k, v) in headers {
+        if !k.trim().is_empty() && !v.trim().is_empty() {
+            map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+    }
+    map
+}
+
+fn parse_hls_inspection(
+    orig_url: &str,
+    final_url: &str,
+    text: &str,
+    headers: &[(String, String)],
+) -> Option<VideoInspection> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with("#EXTM3U") {
+        return None;
+    }
+    if trimmed.contains("#EXT-X-SESSION-KEY") {
+        return None;
+    }
+    let base = engine::Url::parse(final_url).ok()?;
+    let hdr_obj = headers_json_map(headers);
+    let mut formats: Vec<serde_json::Value> = Vec::new();
+
+    if trimmed.contains("#EXT-X-STREAM-INF") {
+        let mut audio_groups: HashSet<String> = HashSet::new();
+        let mut audio_idx = 0usize;
+        for line in trimmed.lines().map(str::trim) {
+            let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else { continue };
+            let attrs = parse_hls_attrs(rest);
+            if !hls_attr(&attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
+                continue;
+            }
+            let Some(raw_uri) = hls_attr(&attrs, "URI").filter(|s| !s.is_empty()) else { continue };
+            let Ok(resolved) = base.join(raw_uri) else { continue };
+            if let Some(gid) = hls_attr(&attrs, "GROUP-ID").filter(|s| !s.is_empty()) {
+                audio_groups.insert(gid.to_string());
+            }
+            let mut f = serde_json::json!({
+                "format_id": format!("hls-audio-{audio_idx}"),
+                "url": resolved.as_str(),
+                "ext": "m4a",
+                "protocol": "m3u8_native",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+            });
+            if let Some(lang) = hls_attr(&attrs, "LANGUAGE").filter(|s| !s.is_empty()) {
+                f["language"] = serde_json::json!(lang);
+            }
+            if let Some(name) = hls_attr(&attrs, "NAME").filter(|s| !s.is_empty()) {
+                f["format_note"] = serde_json::json!(name);
+            }
+            if !hdr_obj.is_empty() {
+                f["http_headers"] = serde_json::Value::Object(hdr_obj.clone());
+            }
+            formats.push(f);
+            audio_idx += 1;
+        }
+
+        let mut pending_attrs: Option<Vec<(String, String)>> = None;
+        let mut vid_idx = 0usize;
+        for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+                pending_attrs = Some(parse_hls_attrs(rest));
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some(attrs) = pending_attrs.take() else { continue };
+            let Ok(resolved) = base.join(line) else { continue };
+            let (width, height) = hls_attr(&attrs, "RESOLUTION")
+                .and_then(|r| r.split_once('x').or_else(|| r.split_once('X')))
+                .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+                .map_or((None, None), |(w, h)| (Some(w), Some(h)));
+            let bw = hls_attr(&attrs, "AVERAGE-BANDWIDTH")
+                .or_else(|| hls_attr(&attrs, "BANDWIDTH"))
+                .and_then(|b| b.parse::<f64>().ok())
+                .filter(|b| b.is_finite() && *b > 0.0);
+            let fps = hls_attr(&attrs, "FRAME-RATE")
+                .and_then(|f| f.parse::<f32>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0);
+            let (parsed_vc, parsed_ac) = hls_attr(&attrs, "CODECS")
+                .map(split_hls_codecs)
+                .unwrap_or((None, None));
+            let has_sep_audio = hls_attr(&attrs, "AUDIO").is_some_and(|g| audio_groups.contains(g));
+            let vcodec = parsed_vc.unwrap_or_else(|| "avc1".to_string());
+            let acodec = if has_sep_audio {
+                "none".to_string()
+            } else {
+                parsed_ac.unwrap_or_else(|| "mp4a.40.2".to_string())
+            };
+            let mut f = serde_json::json!({
+                "format_id": format!("hls-{vid_idx}"),
+                "url": resolved.as_str(),
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "vcodec": vcodec,
+                "acodec": acodec,
+            });
+            if let Some(w) = width {
+                f["width"] = serde_json::json!(w);
+            }
+            if let Some(h) = height {
+                f["height"] = serde_json::json!(h);
+            }
+            if let Some(fps) = fps {
+                f["fps"] = serde_json::json!(fps);
+            }
+            if let Some(bw) = bw {
+                f["tbr"] = serde_json::json!(bw / 1000.0);
+            }
+            if !hdr_obj.is_empty() {
+                f["http_headers"] = serde_json::Value::Object(hdr_obj.clone());
+            }
+            formats.push(f);
+            vid_idx += 1;
+        }
+        if vid_idx == 0 {
+            return None;
+        }
+        let stem = engine::name_from_url(orig_url);
+        let extract = serde_json::json!({
+            "id": stem,
+            "title": stem,
+            "extractor_key": "HLS",
+            "formats": formats,
+        });
+        let raw_json = serde_json::to_vec(&extract).ok()?;
+        let mut info = parse_inspection(orig_url, &raw_json).ok()?;
+        mark_calculating_sizes(&mut info);
+        return (!info.qualities.is_empty()).then_some(info);
+    }
+
+    // Media playlist (#EXTINF:)
+    let mut total_secs = 0.0f64;
+    let mut seg_count = 0usize;
+    let mut has_endlist = false;
+    for line in trimmed.lines().map(str::trim) {
+        if line.starts_with("#EXT-X-ENDLIST") {
+            has_endlist = true;
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            seg_count += 1;
+            if let Some(v) = rest.split(',').next().and_then(|s| s.trim().parse::<f64>().ok())
+                && v.is_finite()
+                && v > 0.0
+            {
+                total_secs += v;
+            }
+        }
+    }
+    if seg_count == 0 {
+        return None;
+    }
+    let mut f = serde_json::json!({
+        "format_id": "hls-0",
+        "url": final_url,
+        "ext": "mp4",
+        "protocol": "m3u8_native",
+        "vcodec": "avc1",
+        "acodec": "mp4a.40.2",
+    });
+    if let Some((sz, _)) = estimate_hls_byterange_size(trimmed) {
+        f["filesize_approx"] = serde_json::json!(sz);
+    }
+    if !hdr_obj.is_empty() {
+        f["http_headers"] = serde_json::Value::Object(hdr_obj);
+    }
+    let stem = engine::name_from_url(orig_url);
+    let mut extract = serde_json::json!({
+        "id": stem,
+        "title": stem,
+        "extractor_key": "HLS",
+        "is_live": !has_endlist,
+        "formats": [f],
+    });
+    if total_secs > 0.0 {
+        extract["duration"] = serde_json::json!(total_secs);
+    }
+    let raw_json = serde_json::to_vec(&extract).ok()?;
+    let mut info = parse_inspection(orig_url, &raw_json).ok()?;
+    mark_calculating_sizes(&mut info);
+    (!info.qualities.is_empty()).then_some(info)
+}
+
+fn direct_media_ext(content_type: &str, url: &str) -> (&'static str, bool) {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let is_audio = ct.starts_with("audio/");
+    let ext = match ct.as_str() {
+        "video/webm" | "audio/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "video/quicktime" => "mov",
+        "video/x-flv" => "flv",
+        "audio/mpeg" => "mp3",
+        "audio/aac" => "aac",
+        "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        _ => {
+            let path = engine::Url::parse(url).ok().map(|u| u.path().to_ascii_lowercase()).unwrap_or_default();
+            if path.ends_with(".webm") {
+                "webm"
+            } else if path.ends_with(".mkv") {
+                "mkv"
+            } else if path.ends_with(".mov") {
+                "mov"
+            } else if path.ends_with(".m4a") {
+                "m4a"
+            } else if path.ends_with(".mp3") {
+                "mp3"
+            } else if is_audio {
+                "m4a"
+            } else {
+                "mp4"
+            }
+        }
+    };
+    (ext, is_audio)
+}
+
+/// Fast native Rust inspection for direct HLS (`#EXTM3U`, including disguised
+/// `/range/...` or `.txt` manifests) and direct MP4/WebM/audio CDN URLs so
+/// embedded video sites (like HDPlay4u) open their quality list in ~150-300ms
+/// without spawning `yt-dlp.exe`.
+async fn direct_media_fast_inspect(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    cancel: &CancellationToken,
+) -> Option<VideoInspection> {
+    if is_html_platform_host(url) || cancel.is_cancelled() {
+        return None;
+    }
+    let req_headers = engine::header_map(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut req = client.get(url).headers(req_headers.clone());
+    if !req_headers.contains_key("user-agent") {
+        req = req.header("user-agent", PREVIEW_UA);
+    }
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        r = tokio::time::timeout(Duration::from_millis(3000), req.send()) => r.ok()?.ok()?,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().to_string();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+
+    // Direct video/audio file (e.g. progressive MP4): inspect from headers without downloading body.
+    if (ct.starts_with("video/") || ct.starts_with("audio/")) && !ct.contains("mpegurl") {
+        let (ext, is_audio) = direct_media_ext(&ct, &final_url);
+        let hdr_obj = headers_json_map(headers);
+        let mut f = serde_json::json!({
+            "format_id": "direct-0",
+            "url": final_url,
+            "ext": ext,
+            "protocol": "https",
+            "vcodec": if is_audio { "none" } else { "avc1" },
+            "acodec": "mp4a.40.2",
+        });
+        if let Some(sz) = content_len {
+            f["filesize"] = serde_json::json!(sz);
+        }
+        if !hdr_obj.is_empty() {
+            f["http_headers"] = serde_json::Value::Object(hdr_obj);
+        }
+        let stem = engine::name_from_url(url);
+        let extract = serde_json::json!({
+            "id": stem,
+            "title": stem,
+            "extractor_key": "Direct",
+            "formats": [f],
+        });
+        let raw_json = serde_json::to_vec(&extract).ok()?;
+        let info = parse_inspection(url, &raw_json).ok()?;
+        return (!info.qualities.is_empty()).then_some(info);
+    }
+
+    // Never read full HTML pages, JSON APIs, or images here — let yt-dlp extract them.
+    let base_ct = ct.split(';').next().unwrap_or("").trim();
+    if matches!(base_ct, "text/html" | "application/xhtml+xml" | "application/json") || base_ct.starts_with("image/") {
+        return None;
+    }
+    if content_len.is_some_and(|n| n > 2 * 1024 * 1024) {
+        return None;
+    }
+
+    // Stream the first chunk(s) to confirm `#EXTM3U` before reading up to 1.5 MB.
+    let mut buf = Vec::new();
+    let mut confirmed_m3u8 = false;
+    while buf.len() < 1_500_000 {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            c = tokio::time::timeout(Duration::from_millis(2500), resp.chunk()) => match c.ok()?.ok()? {
+                Some(b) => b,
+                None => break,
+            },
+        };
+        buf.extend_from_slice(&chunk);
+        if !confirmed_m3u8 && buf.len() >= 16 {
+            let head = String::from_utf8_lossy(&buf[..buf.len().min(64)]);
+            if !head.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+                return None;
+            }
+            confirmed_m3u8 = true;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    parse_hls_inspection(url, &final_url, &text, headers)
+}
+
 async fn inspect_with_phase_mode(
     client: &Client,
     url: &str,
@@ -3437,6 +3868,14 @@ async fn inspect_with_phase_mode(
         phase.set_detail("Fetching YouTube formats");
         if let Some(fast_info) = youtube_fast_inspect(client, url, cancel).await {
             return Ok(Some(fast_info));
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+    } else if !flat_playlist {
+        phase.set_detail("Fetching stream formats");
+        if let Some(fast_stream) = direct_media_fast_inspect(client, url, headers, cancel).await {
+            return Ok(Some(fast_stream));
         }
         if cancel.is_cancelled() {
             return Ok(None);
@@ -9370,5 +9809,51 @@ exit 1
         assert_eq!(info.playlist_entries[0].title, "Deep Learning State of the Art");
         assert_eq!(info.playlist_entries[0].uploader, "Lex Fridman");
         assert_eq!(info.playlist_entries[0].duration, "1:27:41");
+    }
+
+    #[test]
+    fn fast_hls_master_and_media_inspection_parses_disguised_streams() {
+        let master = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio_en.txt\"
+#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1920x1080,FRAME-RATE=24,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"aud\"
+level_1080.txt
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aud\"
+level_720.txt
+";
+        let headers = vec![("Referer".to_string(), "https://hdplay4u.net/".to_string())];
+        let info = parse_hls_inspection(
+            "https://elysianora.top/range/abc123token",
+            "https://elysianora.top/range/abc123token",
+            master,
+            &headers,
+        )
+        .expect("should parse disguised master HLS");
+        assert!(!info.is_playlist);
+        assert!(info.qualities.iter().any(|q| q.label.contains("1080")));
+        assert!(info.qualities.iter().any(|q| q.label.contains("720")));
+        assert!(info.qualities.iter().any(|q| q.is_audio));
+        let q1080 = info.qualities.iter().find(|q| q.label.contains("1080")).unwrap();
+        let pre = q1080.pre_extract.as_ref().expect("pre_extract populated");
+        assert_eq!(pre.tracks.len(), 2, "must pair separate video + audio HLS tracks");
+        assert_eq!(pre.tracks[0].url.as_deref(), Some("https://elysianora.top/range/level_1080.txt"));
+        assert_eq!(pre.tracks[1].url.as_deref(), Some("https://elysianora.top/range/audio_en.txt"));
+        assert_eq!(
+            pre.tracks[0].http_headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str),
+            Some("https://hdplay4u.net/")
+        );
+
+        let media = "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXTINF:4.5,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        let minfo = parse_hls_inspection(
+            "https://cdn.example/video.m3u8",
+            "https://cdn.example/video.m3u8",
+            media,
+            &headers,
+        )
+        .expect("should parse media HLS");
+        assert_eq!(minfo.qualities.len(), 1);
+        assert_eq!(minfo.duration_secs, Some(10.5));
+        assert!(minfo.live_badge.is_empty());
     }
 }

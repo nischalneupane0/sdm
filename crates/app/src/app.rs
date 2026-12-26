@@ -1978,33 +1978,55 @@ impl Ctl {
                     }
                 });
             } else {
-                let client = self.client.clone();
-                let u_prev = url.to_string();
-                let cancel_prev = cancel.clone();
-                self.rt.spawn(async move {
-                    let (qt, th) = ytdlp::quick_preview(&client, &u_prev, &cancel_prev).await;
-                    if qt.is_none() && th.is_none() {
-                        return;
-                    }
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_ctl(move |c| {
-                            if !c.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
-                                return;
-                            }
-                            if let Some(title) = qt
-                                && let Some(ui) = c.dialog_target()
-                                && ui.get_video_dialog_title().is_empty()
-                            {
-                                ui.set_video_dialog_title(title.into());
-                            }
-                            if let Some(t) = th
-                                && c.video_inspect.as_ref().is_some_and(|s| s.seq == seq && s.thumb.is_none())
-                            {
-                                c.set_video_thumbnail(seq, Arc::new(t));
-                            }
+                if let Some(thumb_url) = page_thumbnail.clone() {
+                    let client_i = self.client.clone();
+                    let cancel_i = cancel.clone();
+                    self.rt.spawn(async move {
+                        let thumb = tokio::select! {
+                            biased;
+                            _ = cancel_i.cancelled() => return,
+                            t = ytdlp::fetch_preview_thumbnail(&client_i, &thumb_url) => t,
+                        };
+                        if let Some(t) = thumb {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_ctl(move |c| {
+                                    if c.video_inspect.as_ref().is_some_and(|s| s.seq == seq && s.thumb.is_none()) {
+                                        c.set_video_thumbnail(seq, Arc::new(t));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+                if page_title.is_none() || page_thumbnail.is_none() {
+                    let client = self.client.clone();
+                    let u_prev = url.to_string();
+                    let cancel_prev = cancel.clone();
+                    self.rt.spawn(async move {
+                        let (qt, th) = ytdlp::quick_preview(&client, &u_prev, &cancel_prev).await;
+                        if qt.is_none() && th.is_none() {
+                            return;
+                        }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_ctl(move |c| {
+                                if !c.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+                                    return;
+                                }
+                                if let Some(title) = qt
+                                    && let Some(ui) = c.dialog_target()
+                                    && ui.get_video_dialog_title().is_empty()
+                                {
+                                    ui.set_video_dialog_title(title.into());
+                                }
+                                if let Some(t) = th
+                                    && c.video_inspect.as_ref().is_some_and(|s| s.seq == seq && s.thumb.is_none())
+                                {
+                                    c.set_video_thumbnail(seq, Arc::new(t));
+                                }
+                            });
                         });
                     });
-                });
+                }
             }
         }
 
