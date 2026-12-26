@@ -145,6 +145,16 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     }
   }
 
+  function isInstagramStoryUrl(url) {
+    try {
+      const u = new URL(url);
+      const h = u.hostname.toLowerCase();
+      return (h === 'instagram.com' || h.endsWith('.instagram.com')) && u.pathname.toLowerCase().startsWith('/stories/');
+    } catch (_) {
+      return false;
+    }
+  }
+
   const SOCIAL_FEED_HOST_RE = /(?:^|\.)(?:facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|reddit\.com)$/i;
 
   function isSocialFeedUrl(url) {
@@ -700,7 +710,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         V.openInSdm(tab.url, { incognito, pageTitle: fallbackTabTitle }).catch(() => {});
         return;
       }
-      if (V.isSupportedVideoPage(tab.url)) {
+      if (V.isSupportedVideoPage(tab.url) && !isInstagramStoryUrl(tab.url)) {
         queryPageVideo(tab.id).then((pageVideo) => {
           const resolvedTitle = V.cleanPageTitle(pageVideo && pageVideo.title, tab.url) || fallbackTabTitle;
           const pageThumbnail = (pageVideo && pageVideo.thumbnail) || '';
@@ -714,7 +724,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       Promise.all([extractorsLoaded, queryPageVideo(tab.id, pageQueryBudget), getBestMediaAsync(tab.id)]).then(([, pageVideo, best]) => {
         const resolvedTitle = V.cleanPageTitle(pageVideo && pageVideo.title, tab.url) || fallbackTabTitle;
         const pageThumbnail = (pageVideo && pageVideo.thumbnail) || '';
-        if (V.isSupportedVideoPage(tab.url)) {
+        if (V.isSupportedVideoPage(tab.url) && !isInstagramStoryUrl(tab.url)) {
           return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });
         }
         if (pageVideo && pageVideo.url && V.isCapturableUrl(pageVideo.url)) {

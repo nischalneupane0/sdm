@@ -39,8 +39,10 @@
   }
 
   const IS_FACEBOOK = /(?:^|\.)facebook\.com$/i.test(location.hostname || '');
+  const IS_INSTAGRAM = /(?:^|\.)instagram\.com$/i.test(location.hostname || '');
   const IS_TIKTOK = /(?:^|\.)tiktok\.com$/i.test(location.hostname || '');
   const fbGraphqlPayloads = [];
+  const igApiPayloads = [];
   const ttThumbsById = new Map(); // videoId -> originCover/cover URL
   const FB_URL_KEYS = [
     '"progressive_url":"',
@@ -135,12 +137,20 @@
       .replace(/&amp;/g, '&');
   }
 
+  function isMetaCdnUrl(u) {
+    return Boolean(u && (u.includes('fbcdn.net') || u.includes('cdninstagram.com')));
+  }
+
   function extractDashPairFromSlice(text, startPos, maxLen) {
     const slice = text.slice(startPos, startPos + maxLen);
-    const key = '"dash_manifest":"';
-    const idx = slice.indexOf(key);
+    let idx = slice.indexOf('"dash_manifest":"');
+    let keyLen = '"dash_manifest":"'.length;
+    if (idx === -1) {
+      idx = slice.indexOf('"video_dash_manifest":"');
+      keyLen = '"video_dash_manifest":"'.length;
+    }
     if (idx === -1) return null;
-    const start = idx + key.length;
+    const start = idx + keyLen;
     // Scan until unescaped closing quote of the JSON string value.
     let end = start;
     while (end < slice.length && end - start < 40000) {
@@ -154,7 +164,7 @@
     }
     if (end <= start || end >= slice.length) return null;
     const xml = unescapeDashXml(slice.slice(start, end));
-    if (!xml.includes('<BaseURL>') || !xml.includes('fbcdn.net')) return null;
+    if (!xml.includes('<BaseURL>') || !isMetaCdnUrl(xml)) return null;
 
     let bestVideo = null;
     let bestAudio = null;
@@ -166,7 +176,7 @@
       const baseMatch = body.match(/<BaseURL[^>]*>([\s\S]*?)<\/BaseURL>/i);
       if (!baseMatch || !baseMatch[1]) continue;
       const u = normalizeUrl(stripFbRange(baseMatch[1].trim()));
-      if (!u || !u.includes('fbcdn.net')) continue;
+      if (!isMetaCdnUrl(u)) continue;
       const bw = parseInt((attrs.match(/\bbandwidth="(\d+)"/i) || [])[1] || '0', 10) || 0;
       const height = parseInt((attrs.match(/\bheight="(\d+)"/i) || [])[1] || '0', 10) || 0;
       const mime = ((attrs.match(/\bmimeType="([^"]+)"/i) || [])[1] || '').toLowerCase();
@@ -341,6 +351,153 @@
     });
   }
 
+  function inspectInstagramApiJson(text) {
+    if (!IS_INSTAGRAM || !text || text.length < 100 || !isMetaCdnUrl(text)) return;
+    if (!text.includes('"video_versions"') && !text.includes('"video_dash_manifest"') && !text.includes('"dash_manifest"')) return;
+    igApiPayloads.unshift(text);
+    if (igApiPayloads.length > 20) igApiPayloads.pop();
+  }
+
+  function extractIgVideoVersionFromSlice(slice) {
+    const key = '"video_versions":[';
+    const idx = slice.indexOf(key);
+    if (idx === -1) return '';
+    const arrSlice = slice.slice(idx + key.length, idx + key.length + 12000);
+    const endBracket = arrSlice.indexOf(']');
+    const block = endBracket !== -1 ? arrSlice.slice(0, endBracket) : arrSlice;
+    let bestUrl = '';
+    let bestScore = -1;
+    const objRe = /\{[^{}]{10,3000}\}/g;
+    let m;
+    while ((m = objRe.exec(block)) !== null) {
+      const obj = m[0];
+      const um = obj.match(/"url"\s*:\s*"([^"]+)"/);
+      if (!um || !um[1]) continue;
+      const u = normalizeUrl(stripFbRange(unescapeFbUrl(um[1])));
+      if (!isMetaCdnUrl(u)) continue;
+      const w = parseInt((obj.match(/"width"\s*:\s*(\d+)/) || [])[1] || '0', 10) || 0;
+      const h = parseInt((obj.match(/"height"\s*:\s*(\d+)/) || [])[1] || '0', 10) || 0;
+      const score = w * h;
+      if (score > bestScore) {
+        bestScore = score;
+        bestUrl = u;
+      }
+    }
+    return bestUrl;
+  }
+
+  function extractIgThumbFromSlice(slice) {
+    const key = '"image_versions2"';
+    const idx = slice.indexOf(key);
+    if (idx === -1) return '';
+    const block = slice.slice(idx, idx + 8000);
+    const um = block.match(/"url"\s*:\s*"([^"]+)"/);
+    if (!um || !um[1]) return '';
+    const u = normalizeUrl(unescapeFbUrl(um[1]));
+    return isMetaCdnUrl(u) ? u : '';
+  }
+
+  function findIgStoryBounds(txt, hit) {
+    const maxForward = Math.min(txt.length, hit + 32000);
+    // Stop before the next story item (`"pk":"<15+ digits>"`) so we never bleed into a neighbor story.
+    const nextPkRe = /"pk"\s*:\s*"?\d{15,22}"?/g;
+    nextPkRe.lastIndex = hit + 40;
+    let end = maxForward;
+    const nm = nextPkRe.exec(txt);
+    if (nm && nm.index < end) end = nm.index;
+    const minBack = Math.max(0, hit - 10000);
+    let start = minBack;
+    const prevSlice = txt.slice(minBack, hit);
+    let lastPk = -1;
+    const prevPkRe = /"pk"\s*:\s*"?\d{15,22}"?/g;
+    let pm;
+    while ((pm = prevPkRe.exec(prevSlice)) !== null) {
+      lastPk = minBack + pm.index;
+    }
+    if (lastPk >= minBack) start = lastPk;
+    return { start, end };
+  }
+
+  function queryIgStoryFromSources(storyId, sources) {
+    if (!storyId) return null;
+    for (const txt of sources) {
+      let searchFrom = 0;
+      while (searchFrom < txt.length) {
+        const hit = txt.indexOf(storyId, searchFrom);
+        if (hit === -1) break;
+        searchFrom = hit + storyId.length;
+        const { start, end } = findIgStoryBounds(txt, hit);
+        const ranges = [
+          [hit, end - hit],
+          [start, end - start],
+        ];
+        for (const [rStart, rLen] of ranges) {
+          if (rLen <= 0) continue;
+          const slice = txt.slice(rStart, rStart + rLen);
+          const thumbUrl = extractIgThumbFromSlice(slice);
+          const videoUrl = extractIgVideoVersionFromSlice(slice);
+          if (videoUrl) {
+            return { url: videoUrl, audioUrl: '', thumbUrl };
+          }
+          const dash = extractDashPairFromSlice(txt, rStart, rLen);
+          if (dash && dash.url) {
+            return { url: dash.url, audioUrl: dash.audioUrl || '', thumbUrl };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (IS_INSTAGRAM) {
+    window.addEventListener('__sdm_query_ig_story', () => {
+      try {
+        const root = document.documentElement;
+        if (!root || !root.dataset) return;
+        const storyId = String(root.dataset.sdmIgStoryId || '').trim();
+        delete root.dataset.sdmIgUrl;
+        delete root.dataset.sdmIgAudioUrl;
+        delete root.dataset.sdmIgThumbUrl;
+        const sources = igApiPayloads.slice();
+        for (const sc of document.querySelectorAll('script[type="application/json"], script:not([src])')) {
+          const t = sc.textContent || '';
+          if (t.length >= 100 && isMetaCdnUrl(t)) sources.push(t);
+        }
+        const matched = queryIgStoryFromSources(storyId, sources);
+        if (matched && matched.url) {
+          root.dataset.sdmIgUrl = matched.url;
+          if (matched.audioUrl) root.dataset.sdmIgAudioUrl = matched.audioUrl;
+          if (matched.thumbUrl) root.dataset.sdmIgThumbUrl = matched.thumbUrl;
+          return;
+        }
+        // Fallback: most recent cdninstagram.com / fbcdn.net video resource in Performance API
+        // paired with its matching audio track via efg.video_id.
+        if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+          const entries = performance.getEntriesByType('resource') || [];
+          let pickedVideo = null;
+          const audioByVid = new Map();
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const name = entries[i] && entries[i].name;
+            if (!isMetaCdnUrl(name)) continue;
+            if (!/\.mp4(?:[?#]|$)/i.test(name) && !name.includes('/o1/v/')) continue;
+            const info = decodeEfgInfo(name);
+            const clean = stripFbRange(name);
+            if (info.isAudio) {
+              if (info.videoId && !audioByVid.has(info.videoId)) audioByVid.set(info.videoId, clean);
+              continue;
+            }
+            if (!pickedVideo) pickedVideo = { url: clean, videoId: info.videoId };
+          }
+          if (pickedVideo) {
+            root.dataset.sdmIgUrl = pickedVideo.url;
+            const matchedAudio = pickedVideo.videoId ? audioByVid.get(pickedVideo.videoId) : '';
+            if (matchedAudio) root.dataset.sdmIgAudioUrl = matchedAudio;
+          }
+        }
+      } catch (_) { /* ignore */ }
+    });
+  }
+
   function inspectTikTokApiJson(text) {
     if (!IS_TIKTOK || !text || text.length < 100 || !text.includes('tiktokcdn')) return;
     // Scan item objects for `"id":"<17-20 digits>"` paired with `originCover` / `cover`.
@@ -458,13 +615,15 @@
             if (SKIP_URL_RE.test(finalUrl)) return;
             const ct = (resp.headers && resp.headers.get('content-type')) || '';
             const isFbGraphql = IS_FACEBOOK && finalUrl.includes('/api/graphql');
+            const isIgApi = IS_INSTAGRAM && /(?:\/api\/v1\/feed\/reels_|\/graphql\/query|\/api\/graphql)/i.test(finalUrl);
             const isTtApi = IS_TIKTOK && /\/api\/(?:recommend|post|item|related|search|creator)\//i.test(finalUrl);
-            if (!isFbGraphql && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
+            if (!isFbGraphql && !isIgApi && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
             const cl = parseInt((resp.headers && resp.headers.get('content-length')) || '0', 10);
-            if (!isFbGraphql && !isTtApi && cl > 512 * 1024) return;
-            if ((isFbGraphql || isTtApi) && cl > 4 * 1024 * 1024) return;
+            if (!isFbGraphql && !isIgApi && !isTtApi && cl > 512 * 1024) return;
+            if ((isFbGraphql || isIgApi || isTtApi) && cl > 4 * 1024 * 1024) return;
             resp.clone().text().then((txt) => {
               if (isFbGraphql) inspectFacebookGraphql(txt);
+              else if (isIgApi) inspectInstagramApiJson(txt);
               else if (isTtApi) inspectTikTokApiJson(txt);
               else inspectText(finalUrl, txt);
             }).catch(() => {});
@@ -488,12 +647,15 @@
         const finalUrl = normalizeUrl(this.responseURL) || reqUrl;
         if (SKIP_URL_RE.test(finalUrl)) return;
         const isFbGraphql = IS_FACEBOOK && finalUrl.includes('/api/graphql');
+        const isIgApi = IS_INSTAGRAM && /(?:\/api\/v1\/feed\/reels_|\/graphql\/query|\/api\/graphql)/i.test(finalUrl);
         const isTtApi = IS_TIKTOK && /\/api\/(?:recommend|post|item|related|search|creator)\//i.test(finalUrl);
-        if (!isFbGraphql && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
+        if (!isFbGraphql && !isIgApi && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
         if (rt === '' || rt === 'text') {
           const txt = this.responseText;
           if (isFbGraphql) {
             if (txt && txt.length <= 4 * 1024 * 1024) inspectFacebookGraphql(txt);
+          } else if (isIgApi) {
+            if (txt && txt.length <= 4 * 1024 * 1024) inspectInstagramApiJson(txt);
           } else if (isTtApi) {
             if (txt && txt.length <= 4 * 1024 * 1024) inspectTikTokApiJson(txt);
           } else if (txt && txt.length <= 512 * 1024) {

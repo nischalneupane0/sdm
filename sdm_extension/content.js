@@ -370,10 +370,46 @@
       return { url: '', audioUrl: '', thumbnail: '' };
     }
 
+    function extractInstagramStoryMedia(videoEl) {
+      for (const src of [videoEl && videoEl.currentSrc, videoEl && videoEl.src]) {
+        if (src && isCapturableUrl(src)) return { url: src, audioUrl: '', thumbnail: '' };
+      }
+      const segs = location.pathname.split('/').filter(Boolean);
+      const storyId = segs.slice(1).reverse().find((s) => /^\d{15,22}$/.test(s)) || '';
+      try {
+        const root = document.documentElement;
+        if (root && root.dataset) {
+          root.dataset.sdmIgStoryId = storyId;
+          delete root.dataset.sdmIgUrl;
+          delete root.dataset.sdmIgAudioUrl;
+          delete root.dataset.sdmIgThumbUrl;
+          window.dispatchEvent(new Event('__sdm_query_ig_story'));
+          const foundUrl = root.dataset.sdmIgUrl || '';
+          const foundAudio = root.dataset.sdmIgAudioUrl || '';
+          const foundThumb = root.dataset.sdmIgThumbUrl || '';
+          delete root.dataset.sdmIgStoryId;
+          delete root.dataset.sdmIgUrl;
+          delete root.dataset.sdmIgAudioUrl;
+          delete root.dataset.sdmIgThumbUrl;
+          if (foundUrl && isCapturableUrl(foundUrl)) {
+            return {
+              url: foundUrl,
+              audioUrl: isCapturableUrl(foundAudio) ? foundAudio : '',
+              thumbnail: isCapturableUrl(foundThumb) ? foundThumb : '',
+            };
+          }
+        }
+      } catch (_) { /* ignore */ }
+      return { url: '', audioUrl: '', thumbnail: '' };
+    }
+
     function findPermalinkInContainer(videoEl) {
       const host = (location.hostname || '').toLowerCase();
       if (host.includes('facebook.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
         return extractFacebookStoryMedia(videoEl);
+      }
+      if (host.includes('instagram.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
+        return extractInstagramStoryMedia(videoEl);
       }
       if (!videoEl) return '';
       const container = findCardContainer(videoEl);
@@ -396,9 +432,6 @@
       if (host.includes('facebook.com')) {
         selector = 'a[href*="/reel/"], a[href*="/watch/?v="], a[href*="/videos/"], a[href*="/share/v/"], a[href*="/share/r/"], a[href*="/video/"]';
       } else if (host.includes('instagram.com')) {
-        if (location.pathname.toLowerCase().startsWith('/stories/')) {
-          return location.href.split('?')[0];
-        }
         selector = 'a[href*="/reel/"], a[href*="/p/"], a[href*="/tv/"], a[href*="/stories/"]';
       } else if (host.includes('x.com') || host.includes('twitter.com')) {
         selector = 'a[href*="/status/"]';

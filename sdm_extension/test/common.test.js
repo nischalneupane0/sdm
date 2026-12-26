@@ -1285,3 +1285,98 @@ test('sniffer.js extracts exact TikTok video originCover thumbnail by video ID',
 
   assert.equal(dataset.sdmTtThumbUrl, 'https://p16-common-sign.tiktokcdn.com/tos-useast5/origin_jpeg.image');
 });
+
+test('sniffer.js and background.js extract exact Instagram Story video, thumbnail, and paired audio without hitting Chrome cookie DB', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
+
+  const listeners = {};
+  const dataset = {};
+  const igTrayJson = JSON.stringify({
+    reels_media: [{
+      items: [
+        {
+          pk: '4060031094357700001',
+          image_versions2: { candidates: [{ width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/prev_thumb.jpg' }] },
+          video_versions: [{ width: 720, height: 1280, url: 'https://scontent.cdninstagram.com/v/prev_story.mp4' }],
+        },
+        {
+          pk: '4060031094357705383',
+          image_versions2: { candidates: [{ width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg' }] },
+          video_versions: [
+            { width: 480, height: 854, url: 'https://scontent.cdninstagram.com/v/parbat_sd.mp4' },
+            { width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/parbat_hd.mp4' },
+          ],
+        },
+      ],
+    }],
+  });
+
+  const sandbox = {
+    URL,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextDecoder,
+    Uint8Array,
+    location: { href: 'https://www.instagram.com/stories/parbatpandey.1/4060031094357705383/', hostname: 'www.instagram.com', pathname: '/stories/parbatpandey.1/4060031094357705383/' },
+    document: {
+      contentType: 'text/html',
+      documentElement: { dataset },
+      querySelectorAll: () => [{ textContent: igTrayJson }],
+    },
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    postMessage: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  dataset.sdmIgStoryId = '4060031094357705383';
+  listeners['__sdm_query_ig_story']();
+  assert.equal(dataset.sdmIgUrl, 'https://scontent.cdninstagram.com/v/parbat_hd.mp4');
+  assert.equal(dataset.sdmIgThumbUrl, 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg');
+
+  // Verify background.js routes Instagram Stories through direct CDN media rather than raw instagram.com/stories/... URL
+  const { calls, chrome } = load({ reply: { ok: true } });
+  const actionState = { clicked: [] };
+  chrome.runtime.onMessage = { addListener: () => {} };
+  chrome.runtime.onInstalled = { addListener: () => {} };
+  chrome.runtime.onStartup = { addListener: () => {} };
+  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
+  chrome.downloads.onCreated = { addListener: () => {} };
+  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onActivated: { addListener: () => {} },
+    sendMessage: (_tabId, _msg, cb) => cb({
+      url: dataset.sdmIgUrl,
+      audioUrl: '',
+      title: 'parbatpandey.1 Story',
+      thumbnail: dataset.sdmIgThumbUrl,
+    }),
+  };
+  chrome.action = {
+    setPopup: () => {},
+    setTitle: () => {},
+    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setImmediate(r));
+
+  actionState.clicked[0]({
+    id: 99,
+    url: 'https://www.instagram.com/stories/parbatpandey.1/4060031094357705383/',
+    title: 'Stories • Instagram',
+    incognito: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const last = calls.native.at(-1).msg;
+  assert.equal(last.open_dialog, true);
+  assert.equal(last.url, 'https://scontent.cdninstagram.com/v/parbat_hd.mp4');
+  assert.equal(last.headers['X-SDM-Page-Title'], 'parbatpandey.1 Story');
+  assert.equal(last.headers['X-SDM-Page-Thumbnail'], 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg');
+});
