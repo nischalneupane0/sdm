@@ -45,6 +45,16 @@ fn app_path() -> PathBuf {
         .unwrap_or_else(|| "sdm".into())
 }
 
+#[cfg(windows)]
+fn allow_set_foreground(pid: u32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    }
+    // SAFETY: Win32 API that accepts a PID or ASFW_ANY (u32::MAX) with no pointers.
+    unsafe { AllowSetForegroundWindow(pid) };
+}
+
 fn launch_app(background: bool) -> io::Result<()> {
     let mut c = Command::new(app_path());
     if background {
@@ -64,6 +74,8 @@ fn launch_app(background: bool) -> io::Result<()> {
     }
     // Reap it in the background so it never lingers as a zombie of this short-lived process.
     let mut child = c.spawn()?;
+    #[cfg(windows)]
+    allow_set_foreground(child.id());
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -99,7 +111,13 @@ fn handle(dir: &Path, msg: Message) -> Reply {
         // Checking the connection must not start the app.
         return match ipc::send(dir, &msg, Duration::from_secs(3)) {
             Ok(r) if r.ok => Reply { running: Some(true), ..r },
-            _ => Reply { ok: true, version: Some(ipc::VERSION.into()), running: Some(false), ..Default::default() },
+            _ => Reply {
+                ok: true,
+                version: Some(ipc::VERSION.into()),
+                running: Some(false),
+                theme: Some(crate::store::load_settings(dir).theme.clamp(0, 2)),
+                ..Default::default()
+            },
         };
     }
     if msg.req == Request::Extractors {
@@ -113,6 +131,11 @@ fn handle(dir: &Path, msg: Message) -> Reply {
             ..Default::default()
         };
     }
+    #[cfg(windows)]
+    if matches!(msg.req, Request::Add { .. } | Request::Show) {
+        // Delegate any browser foreground activation right to the GUI process.
+        allow_set_foreground(u32::MAX);
+    }
     match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
         Ok(r) => r,
         Err(ipc::SendError::Connect(_)) => {
@@ -125,7 +148,12 @@ fn handle(dir: &Path, msg: Message) -> Reply {
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             let mut delay = Duration::from_millis(2);
             loop {
-                match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
+                #[cfg(windows)]
+    if matches!(msg.req, Request::Add { .. } | Request::Show) {
+        // Delegate any browser foreground activation right to the GUI process.
+        allow_set_foreground(u32::MAX);
+    }
+    match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
                     Ok(r) => return r,
                     Err(ipc::SendError::Connect(e)) => {
                         if std::time::Instant::now() >= deadline {

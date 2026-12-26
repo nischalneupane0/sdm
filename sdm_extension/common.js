@@ -3,9 +3,10 @@
   'use strict';
 
   const HOST = 'com.sdm.host';
-  const DEFAULTS = { enabled: true, minSizeMB: 0 };
+  const DEFAULTS = { enabled: true, minSizeMB: 0, theme: 0 };
   const ERASE_BACKOFF_MS = [150, 300, 600];
-  let idleDisconnectMs = 30000;
+  let idleDisconnectMs = 60000;
+  const EXTRACTORS_TTL_MS = 6 * 60 * 60 * 1000;
   const api = () => chrome;
   let settingsCache = null;
   let nativePort = null;
@@ -71,6 +72,7 @@
       idleTimer = null;
       if (pendingNative.length === 0) disconnectNative();
     }, idleDisconnectMs);
+    if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
   }
 
   function openNativePort() {
@@ -86,8 +88,13 @@
       const reason = (err && err.message) || (port.error && port.error.message) || 'Native host disconnected';
       if (nativePort === port) nativePort = null;
       clearIdleTimer();
-      while (pendingNative.length > 0) {
-        pendingNative.shift().reject(new Error(reason));
+      const stranded = pendingNative.splice(0, pendingNative.length);
+      for (const waiter of stranded) {
+        if (typeof waiter.retry === 'function') {
+          waiter.retry();
+        } else {
+          waiter.reject(new Error(reason));
+        }
       }
     });
     nativePort = port;
@@ -102,8 +109,13 @@
     return new Promise((resolve, reject) => {
       clearIdleTimer();
       const post = (allowRetry) => {
-        let port = nativePort || openNativePort();
-        const waiter = { resolve, reject };
+        const reused = Boolean(nativePort);
+        const port = nativePort || openNativePort();
+        const waiter = {
+          resolve,
+          reject,
+          retry: (allowRetry && reused) ? () => post(false) : null,
+        };
         pendingNative.push(waiter);
         try {
           port.postMessage(message);
@@ -174,6 +186,7 @@
   const TWO_PART_CCTLD_SECOND = new Set(['co', 'com', 'org', 'net', 'edu', 'gov', 'ac', 'ne', 'or', 'go', 'tv']);
   let extractorStamp = '';
   let extractorLastSyncAt = 0;
+  let extractorSyncInFlight = null;
   let extractorDomains = new Set(SEED_VIDEO_HOSTS);
   let extractorNames = new Set();
 
@@ -211,21 +224,27 @@
   }
 
   function isExtractorsStale() {
-    return Date.now() - extractorLastSyncAt > 5 * 60 * 1000;
+    return Date.now() - extractorLastSyncAt > EXTRACTORS_TTL_MS;
   }
 
   async function syncExtractors() {
+    if (extractorSyncInFlight) return extractorSyncInFlight;
     extractorLastSyncAt = Date.now();
-    try {
-      const reply = await sendNative({ type: 'extractors', source: 'extension' });
-      if (!reply || !reply.ok || (!Array.isArray(reply.domains) && !Array.isArray(reply.names))) return false;
-      const payload = { stamp: reply.stamp || '', syncedAt: extractorLastSyncAt, domains: reply.domains || [], names: reply.names || [] };
-      const changed = applyExtractorLists(payload);
-      await setSettings({ extractors: payload });
-      return changed;
-    } catch (_) {
-      return false;
-    }
+    extractorSyncInFlight = (async () => {
+      try {
+        const reply = await sendNative({ type: 'extractors', source: 'extension' });
+        if (!reply || !reply.ok || (!Array.isArray(reply.domains) && !Array.isArray(reply.names))) return false;
+        const payload = { stamp: reply.stamp || '', syncedAt: extractorLastSyncAt, domains: reply.domains || [], names: reply.names || [] };
+        const changed = applyExtractorLists(payload);
+        await setSettings({ extractors: payload });
+        return changed;
+      } catch (_) {
+        return false;
+      } finally {
+        extractorSyncInFlight = null;
+      }
+    })();
+    return extractorSyncInFlight;
   }
 
   function hostMatchesSet(host, set) {
@@ -275,8 +294,8 @@
     if (hostMatchesSet(host, SEED_VIDEO_HOSTS)) return true;
     if ((hostMatchesDomain(host, 'x.com') || hostMatchesDomain(host, 'twitter.com')) && path.includes('/status/')) return true;
     if (hostMatchesDomain(host, 'reddit.com') && (path.includes('/comments/') || path.includes('/s/'))) return true;
-    if (hostMatchesDomain(host, 'instagram.com') && (path.startsWith('/reel') || path.startsWith('/p/') || path.startsWith('/tv/'))) return true;
-    if (hostMatchesDomain(host, 'facebook.com') && (path.startsWith('/watch') || path.startsWith('/reel') || path.includes('/videos/'))) return true;
+    if (hostMatchesDomain(host, 'instagram.com') && (path.startsWith('/reel') || path.startsWith('/p/') || path.startsWith('/tv/') || path.startsWith('/stories/'))) return true;
+    if (hostMatchesDomain(host, 'facebook.com') && (path.startsWith('/watch') || path.startsWith('/reel') || path.includes('/videos/') || path.startsWith('/share/v/') || path.startsWith('/share/r/') || path.startsWith('/video/'))) return true;
     if (hostMatchesSet(host, extractorDomains)) return true;
     const label = hostRegistrableLabel(host).replace(/[^a-z0-9]/g, '');
     return label.length >= 4 && extractorNames.has(label);
@@ -362,6 +381,9 @@
     }
     if (extra && extra.referrer) headers['Referer'] = extra.referrer;
     if (extra && extra.pageTitle) headers['X-SDM-Page-Title'] = String(extra.pageTitle).trim();
+    if (extra && extra.pageThumbnail && isCapturableUrl(extra.pageThumbnail)) {
+      headers['X-SDM-Page-Thumbnail'] = String(extra.pageThumbnail).trim();
+    }
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
@@ -513,11 +535,16 @@
     }
   }
 
-  /** "Download with SDM" from the right-click menu. */
+  /** "Download with SDM" from the right-click menu or popup media list. */
   async function captureLink(url, pageUrl, opts) {
     if (!/^https?:\/\//i.test(url || '')) return false;
     if (opts && opts.incognito) return false;
-    const payload = await buildPayload(url, { referrer: pageUrl, openDialog: !!(opts && opts.openDialog) });
+    const cleanedTitle = opts && opts.pageTitle ? cleanPageTitle(opts.pageTitle, pageUrl) : '';
+    const payload = await buildPayload(url, {
+      referrer: pageUrl,
+      pageTitle: cleanedTitle || undefined,
+      openDialog: !!(opts && opts.openDialog),
+    });
     try {
       const reply = await sendNative(payload);
       const ok = !!(reply && reply.ok);
@@ -529,14 +556,88 @@
     }
   }
 
+  const GENERIC_EXACT_RE = /^(?:master|index|playlist|manifest|chunklist|prog_index|video|stream|media|untitled|hls stream|dash stream|videoplayback)$/;
+  const GENERIC_PREFIX_RE = /^(?:master|index|playlist|chunklist|prog_index)[\s_-]/;
+  const GENERIC_TRACK_RE = /^(?:media[-_])?(?:video|audio)[-_](?:hvc1|hev1|hevc|avc1|avc|h264|h265|av01|av1|vp8|vp9|vp09|mp4a|aac|opus|vorbis|flac|mp3|ac-?3|ec-?3|dash|hls|init|seg|chunk|track|stream)(?:[-_][a-z0-9.]+)*$/i;
+
+  function isOpaqueId(s) {
+    if (s.length < 20 || /[\s.]/.test(s) || !/^[a-zA-Z0-9_-]+$/.test(s)) return false;
+    if (!/[0-9]/.test(s) || !/[a-z]/.test(s) || !/[A-Z]/.test(s)) return false;
+    let transitions = 0;
+    let prev = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '_' || ch === '-') continue;
+      const cur = ch >= 'A' && ch <= 'Z' ? 1 : (ch >= 'a' && ch <= 'z' ? 2 : 3);
+      if (prev && cur !== prev) transitions++;
+      prev = cur;
+    }
+    return transitions >= 4;
+  }
+
+  function isGenericMediaLabel(label) {
+    const t = String(label || '').trim();
+    if (!t) return true;
+    const stripped = t
+      .replace(/\s*\([^)]*\)\s*$/, '')
+      .replace(/\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|m4a|mp3|aac|opus|ts|m4s)$/i, '')
+      .trim();
+    if (!stripped) return true;
+    const base = stripped.toLowerCase();
+    return GENERIC_EXACT_RE.test(base)
+      || GENERIC_PREFIX_RE.test(base)
+      || GENERIC_TRACK_RE.test(base)
+      || /^media[-_](?:video|audio)[-_][a-z0-9._-]+$/i.test(base)
+      || /^[a-f0-9_-]{16,}$/.test(base)
+      || isOpaqueId(stripped);
+  }
+
+  const BARE_SITE_TITLE_RE = /^(?:facebook|facebook watch|watch|reels|tiktok|tiktok\s*[-|–—]\s*make your day|instagram|x|twitter|youtube|reddit|home)$/i;
+
+  function cleanPageTitle(raw, pageUrl) {
+    let t = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    // Strip leading notification badges like "(20+) Facebook" or "(3) Title"
+    t = t.replace(/^\(\d+\+?\)\s*/, '').trim();
+    if (!t || BARE_SITE_TITLE_RE.test(t)) return '';
+    // Strip trailing site suffixes when a real title precedes them
+    const stripped = t.replace(/\s*[-|–—]\s*(?:facebook|tiktok|instagram|youtube|reddit|twitter|x|hdplay4u)\s*$/i, '').trim();
+    if (stripped && !BARE_SITE_TITLE_RE.test(stripped)) {
+      t = stripped;
+    }
+    if (pageUrl) {
+      try {
+        const host = new URL(pageUrl).hostname.toLowerCase().replace(/^www\./, '');
+        const label = host.split('.')[0] || '';
+        if (label.length >= 3) {
+          const esc = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const next = t.replace(new RegExp('\\s*[-|–—·•]\\s*' + esc + '\\s*$', 'i'), '').trim();
+          if (next && next.length >= 2 && !BARE_SITE_TITLE_RE.test(next)) t = next;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return BARE_SITE_TITLE_RE.test(t) ? '' : t;
+  }
+
+  function isTikTokUrl(url) {
+    try {
+      return hostMatchesDomain(new URL(url).hostname.toLowerCase(), 'tiktok.com');
+    } catch (_) {
+      return false;
+    }
+  }
+
   /** Explicit 1-click toolbar action: open the active video/media page in SDM. */
   async function openInSdm(url, opts) {
     if (!isCapturableUrl(url)) return false;
     const incognito = !!(opts && opts.incognito);
+    const cleanedTitle = cleanPageTitle(opts && opts.pageTitle);
     const payload = await buildPayload(url, {
       referrer: opts && opts.referrer,
+      pageTitle: cleanedTitle || undefined,
+      pageThumbnail: opts && opts.pageThumbnail ? String(opts.pageThumbnail).trim() : undefined,
       openDialog: true,
-      skipCookies: incognito,
+      skipCookies: incognito || isTikTokUrl(url),
     });
     try {
       const reply = await sendNative(payload);
@@ -549,7 +650,15 @@
   async function ping() {
     try {
       const reply = await sendNative({ type: 'ping', source: 'extension' });
-      return reply && reply.ok ? { ok: true, version: reply.version || '' } : { ok: false, error: (reply && reply.error) || 'No answer from SDM' };
+      if (reply && reply.ok) {
+        const out = { ok: true, version: reply.version || '' };
+        if (typeof reply.theme === 'number' && reply.theme >= 0 && reply.theme <= 2) {
+          out.theme = reply.theme;
+          await setSettings({ theme: reply.theme });
+        }
+        return out;
+      }
+      return { ok: false, error: (reply && reply.error) || 'No answer from SDM' };
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e) };
     }
@@ -557,7 +666,7 @@
 
   const exported = {
     HOST, DEFAULTS, getSettings, getSettingsSync, setSettings,
-    isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink, isSupportedVideoPage,
+    isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink, isSupportedVideoPage, isGenericMediaLabel, cleanPageTitle,
     applyExtractorLists, loadExtractors, syncExtractors, isExtractorsStale,
     captureDownload, captureClick, captureLink, openInSdm,
     ping, buildPayload, basename, disconnectNative, setIdleDisconnectMs,

@@ -28,6 +28,17 @@
                                        ],
                                 "run_at":  "document_start",
                                 "all_frames":  true
+                            },
+                            {
+                                "matches":  [
+                                                "\u003call_urls\u003e"
+                                            ],
+                                "js":  [
+                                           "sniffer.js"
+                                       ],
+                                "run_at":  "document_start",
+                                "all_frames":  true,
+                                "world":  "MAIN"
                             }
                         ],
     "background":  {

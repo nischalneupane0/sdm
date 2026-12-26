@@ -541,22 +541,125 @@ fn is_generic_video_title(title: &str) -> bool {
     if t.is_empty() {
         return true;
     }
-    let low = t.to_ascii_lowercase();
-    let stem = low
+    let without_badge = strip_leading_notification_badge(t);
+    let raw_stem = without_badge
         .strip_suffix(".m3u8")
-        .or_else(|| low.strip_suffix(".mpd"))
-        .or_else(|| low.strip_suffix(".mp4"))
-        .or_else(|| low.strip_suffix(".webm"))
-        .or_else(|| low.strip_suffix(".mkv"))
-        .unwrap_or(&low)
+        .or_else(|| t.strip_suffix(".M3U8"))
+        .or_else(|| t.strip_suffix(".mpd"))
+        .or_else(|| t.strip_suffix(".MPD"))
+        .or_else(|| t.strip_suffix(".mp4"))
+        .or_else(|| t.strip_suffix(".MP4"))
+        .or_else(|| t.strip_suffix(".m4v"))
+        .or_else(|| t.strip_suffix(".webm"))
+        .or_else(|| t.strip_suffix(".mkv"))
+        .or_else(|| t.strip_suffix(".mov"))
+        .or_else(|| t.strip_suffix(".m4a"))
+        .or_else(|| t.strip_suffix(".mp3"))
+        .or_else(|| t.strip_suffix(".aac"))
+        .or_else(|| t.strip_suffix(".opus"))
+        .or_else(|| t.strip_suffix(".ts"))
+        .or_else(|| t.strip_suffix(".m4s"))
+        .unwrap_or(t)
         .trim();
+    let low = raw_stem.to_ascii_lowercase();
+    let stem = low.as_str();
     matches!(
         stem,
-        "" | "master" | "index" | "playlist" | "manifest" | "video" | "stream" | "media" | "untitled" | "chunklist" | "prog_index"
+        "" | "master"
+            | "index"
+            | "playlist"
+            | "manifest"
+            | "video"
+            | "stream"
+            | "media"
+            | "untitled"
+            | "chunklist"
+            | "prog_index"
+            | "videoplayback"
+            | "facebook"
+            | "facebook watch"
+            | "watch"
+            | "reels"
+            | "tiktok"
+            | "tiktok - make your day"
+            | "instagram"
+            | "twitter"
+            | "x"
+            | "youtube"
     ) || stem.starts_with("master ")
         || stem.starts_with("index ")
         || stem.starts_with("playlist ")
+        || stem.starts_with("chunklist")
+        || stem.starts_with("prog_index")
+        || stem.starts_with("media-video-")
+        || stem.starts_with("media_video_")
+        || stem.starts_with("media-audio-")
+        || stem.starts_with("media_audio_")
+        || is_codec_track_stem(stem)
+        || is_opaque_media_id(raw_stem)
         || (stem.len() >= 16 && !stem.contains(' ') && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_'))
+}
+
+fn strip_leading_notification_badge(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix('(')
+        && let Some(end) = rest.find(')')
+    {
+        let inner = &rest[..end];
+        let digits = inner.strip_suffix('+').unwrap_or(inner);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return rest[end + 1..].trim();
+        }
+    }
+    trimmed
+}
+
+fn is_opaque_media_id(s: &str) -> bool {
+    if s.len() < 20 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return false;
+    }
+    let (mut has_digit, mut has_lower, mut has_upper) = (false, false, false);
+    let mut transitions = 0usize;
+    let mut prev = 0u8;
+    for b in s.bytes() {
+        if b == b'_' || b == b'-' {
+            continue;
+        }
+        let kind = if b.is_ascii_uppercase() {
+            has_upper = true;
+            1
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+            2
+        } else {
+            has_digit = true;
+            3
+        };
+        if prev != 0 && kind != prev {
+            transitions += 1;
+        }
+        prev = kind;
+    }
+    has_digit && has_lower && has_upper && transitions >= 4
+}
+
+fn is_codec_track_stem(stem: &str) -> bool {
+    let rest = stem
+        .strip_prefix("video-")
+        .or_else(|| stem.strip_prefix("video_"))
+        .or_else(|| stem.strip_prefix("audio-"))
+        .or_else(|| stem.strip_prefix("audio_"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    const TOKENS: &[&str] = &[
+        "hvc1", "hev1", "hevc", "avc1", "avc", "h264", "h265", "av01", "av1", "vp8", "vp9", "vp09", "mp4a", "aac",
+        "opus", "vorbis", "flac", "mp3", "ac3", "ec3", "dash", "hls", "init", "seg", "chunk", "track", "stream",
+    ];
+    TOKENS.iter().any(|tok| {
+        rest == *tok
+            || rest.strip_prefix(tok).is_some_and(|tail| tail.starts_with('-') || tail.starts_with('_') || tail.starts_with('.'))
+    })
 }
 
 fn take_page_title_header(headers: &mut Vec<(String, String)>) -> Option<String> {
@@ -575,6 +678,22 @@ fn take_page_title_header(headers: &mut Vec<(String, String)>) -> Option<String>
     found
 }
 
+fn take_page_thumbnail_header(headers: &mut Vec<(String, String)>) -> Option<String> {
+    let mut found = None;
+    headers.retain(|(k, v)| {
+        if k.eq_ignore_ascii_case("x-sdm-page-thumbnail") {
+            let trimmed = v.trim();
+            if is_http_link(trimmed) && found.is_none() {
+                found = Some(trimmed.to_string());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
 struct VideoDialogState {
     seq: u64,
     url: String,
@@ -582,6 +701,7 @@ struct VideoDialogState {
     cancel: CancellationToken,
     headers: Vec<(String, String)>,
     page_title: Option<String>,
+    page_thumbnail: Option<String>,
     force_playlist: bool,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
@@ -665,6 +785,8 @@ struct Ctl {
     update_progress_timer: Timer,
     tool_progress_timer: Timer,
     video_inspect_timer: Timer,
+    bg_idle_quit: Timer,
+    thumbnails_loaded: bool,
     tools: [ToolEntry; 3],
     tools_model: Rc<VecModel<ToolItem>>,
     tools_prompted: bool,
@@ -684,6 +806,8 @@ struct Ctl {
     win_size: (i32, i32),
     video_inspect: Option<VideoDialogState>,
     inspect_cache: Vec<CachedInspection>,
+    /// Single video URL from which the user clicked "Load Playlist", so they can switch back.
+    playlist_source_url: Option<String>,
     video_seq: u64,
     video_win: Option<VideoDialogWindow>,
     video_win_open: bool,
@@ -751,19 +875,97 @@ fn center_window_on_monitor(win: &slint::Window, expected_logical: Option<(f32, 
     });
 }
 
+#[cfg(windows)]
+fn win32_hwnd(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn win32_bring_to_front(w: &winit::window::Window, topmost: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn SetActiveWindow(hwnd: isize) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    let Some(hwnd) = win32_hwnd(w) else { return };
+    // SAFETY: `hwnd` is a live Win32 handle borrowed from `winit::window::Window`
+    // on the UI thread for the duration of this call.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if topmost {
+            // Place above Chrome immediately even when Windows' foreground lock is active.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 { GetWindowThreadProcessId(fg, std::ptr::null_mut()) } else { 0 };
+        if fg != 0 && fg != hwnd && fg_tid != 0 && fg_tid != cur_tid {
+            let attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+            if attached {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        } else {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+        }
+        if !topmost {
+            // Drop topmost while staying at the top of the normal Z-order above Chrome.
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
 /// Show, unminimize, center, and immediately raise `handle` above any active browser
-/// window (using a brief `AlwaysOnTop` pulse so XWayland/Mutter places it in
-/// front immediately instead of suppressing focus behind native Wayland Chrome).
+/// window (using a brief `AlwaysOnTop` pulse + Win32 foreground handoff so the very
+/// first extension click brings the popup in front of Chrome instead of behind it).
 fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     let win = handle.window();
     win.set_minimized(false);
-    // Set AlwaysOnTop before show() so initial map enters the above-layer directly,
-    // and pulse it on already-mapped windows to override focus-stealing suppression.
+    // Set AlwaysOnTop before show() for already-mapped windows, and again right
+    // after show() because Slint creates the native winit window during show().
     win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
     let _ = handle.show();
     center_window_on_monitor(win, None);
+    win.with_winit_window(|w| {
+        w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        #[cfg(windows)]
+        win32_bring_to_front(w, true);
+        #[cfg(not(windows))]
+        w.focus_window();
+    });
     win.request_redraw();
-    win.with_winit_window(|w| w.focus_window());
 
     let seq = RAISE_SEQ.with(|s| {
         let next = s.get().wrapping_add(1);
@@ -774,12 +976,23 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     Timer::single_shot(Duration::from_millis(120), move || {
         let current = RAISE_SEQ.with(|s| s.get());
         if let Some(h) = weak.upgrade() {
+            if !h.window().is_visible() {
+                return;
+            }
             center_window_on_monitor(h.window(), None);
             h.window().with_winit_window(|w| {
                 if current == seq {
                     w.set_window_level(winit::window::WindowLevel::Normal);
+                    #[cfg(windows)]
+                    win32_bring_to_front(w, false);
+                    #[cfg(not(windows))]
+                    w.focus_window();
+                } else {
+                    #[cfg(windows)]
+                    win32_bring_to_front(w, true);
+                    #[cfg(not(windows))]
+                    w.focus_window();
                 }
-                w.focus_window();
             });
         }
     });
@@ -847,6 +1060,8 @@ impl VideoUi {
     delegate_video_set!(set_video_dialog_show_subtitles, bool);
     delegate_video_get!(get_video_dialog_qualities, ModelRc<VideoQualityOption>);
     delegate_video_set!(set_video_dialog_qualities, ModelRc<VideoQualityOption>);
+    delegate_video_set!(set_video_dialog_video_count, i32);
+    delegate_video_set!(set_video_dialog_audio_count, i32);
     delegate_video_get!(get_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
     delegate_video_set!(set_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
     delegate_video_get!(get_video_dialog_selected_quality, i32);
@@ -855,6 +1070,7 @@ impl VideoUi {
     delegate_video_set!(set_video_dialog_is_playlist, bool);
     delegate_video_set!(set_video_dialog_playlist_note, SharedString);
     delegate_video_set!(set_video_dialog_has_playlist_switch, bool);
+    delegate_video_set!(set_video_dialog_has_single_video_switch, bool);
     delegate_video_get!(get_video_dialog_playlist_items, ModelRc<PlaylistVideoItem>);
     delegate_video_set!(set_video_dialog_playlist_items, ModelRc<PlaylistVideoItem>);
     delegate_video_set!(set_video_dialog_playlist_selected_count, i32);
@@ -1050,6 +1266,9 @@ impl Ctl {
         }
         if let Some(ui) = self.ui.upgrade() {
             let s = self.settings_from_ui(&ui);
+            if let Some(vw) = self.video_win.as_ref().and_then(|vw| vw.as_weak().upgrade()) {
+                vw.global::<Theme>().set_mode(s.theme.clamp(0, 2));
+            }
             store::save_settings(&self.cfg.data_dir, &s);
         }
     }
@@ -1195,7 +1414,7 @@ impl Ctl {
         self.refresh_stats();
         self.save_soon();
         // Window already closed and nothing left to do: finish quietly.
-        if self.background && !self.busy() {
+        if self.background && !self.busy() && !self.video_win_open {
             self.quit();
         }
     }
@@ -1411,12 +1630,16 @@ impl Ctl {
 
     fn ensure_video_window(&mut self) -> Option<VideoDialogWindow> {
         if let Some(vw) = self.video_win.as_ref().and_then(|vw| vw.as_weak().upgrade()) {
+            if let Some(ui) = self.ui.upgrade() {
+                vw.global::<Theme>().set_mode(ui.global::<Theme>().get_mode().clamp(0, 2));
+            }
             return Some(vw);
         }
         let vw = VideoDialogWindow::new().ok()?;
         vw.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         if let Some(ui) = self.ui.upgrade() {
             vw.set_cookie_browsers(ui.get_cookie_browsers());
+            vw.global::<Theme>().set_mode(ui.global::<Theme>().get_mode().clamp(0, 2));
         }
         vw.on_inspect_video(|u| with_ctl(move |c| c.reopen_current_video_dialog(&u)));
         vw.on_retry_video_with_browser(|idx| with_ctl(move |c| c.retry_video_with_browser(idx)));
@@ -1424,6 +1647,7 @@ impl Ctl {
         vw.on_toggle_video_subtitle(|idx| with_ctl(move |c| c.toggle_video_subtitle(idx)));
         vw.on_set_all_video_subtitles(|v| with_ctl(move |c| c.set_all_video_subtitles(v)));
         vw.on_load_video_playlist(|| with_ctl(|c| c.load_video_playlist()));
+        vw.on_load_single_video(|| with_ctl(|c| c.load_single_video()));
         vw.on_toggle_playlist_item(|idx| with_ctl(move |c| c.toggle_playlist_item(idx)));
         vw.on_set_all_playlist_items(|v| with_ctl(move |c| c.set_all_playlist_items(v)));
         vw.on_submit_video_dialog(|| with_ctl(|c| c.submit_video_dialog()));
@@ -1433,6 +1657,14 @@ impl Ctl {
             vw.on_minimize(move || {
                 if let Some(vw) = w.upgrade() {
                     vw.window().set_minimized(true);
+                }
+            });
+        }
+        {
+            let w = vw.as_weak();
+            vw.on_toggle_max(move || {
+                if let Some(vw) = w.upgrade() {
+                    vw.window().with_winit_window(|win| win.set_maximized(!win.is_maximized()));
                 }
             });
         }
@@ -1479,6 +1711,7 @@ impl Ctl {
     fn load_video_playlist(&mut self) {
         let Some(state) = self.video_inspect.as_ref() else { return };
         let headers = state.headers.clone();
+        let source_url = state.url.clone();
         let playlist_url = state
             .inspection
             .as_ref()
@@ -1488,7 +1721,14 @@ impl Ctl {
         if playlist_url.is_empty() {
             return;
         }
-        self.open_video_dialog_target_mode(&playlist_url, headers, self.video_win_open, true, true, None);
+        self.playlist_source_url = Some(source_url);
+        self.open_video_dialog_target_mode(&playlist_url, headers, self.video_win_open, false, true, None);
+    }
+
+    fn load_single_video(&mut self) {
+        let Some(video_url) = self.playlist_source_url.clone() else { return };
+        let headers = self.video_inspect.as_ref().map(|s| s.headers.clone()).unwrap_or_default();
+        self.open_video_dialog_target_mode(&video_url, headers, self.video_win_open, false, false, None);
     }
 
     fn open_video_dialog_target(&mut self, url: &str, headers: Vec<(String, String)>, standalone: bool, force: bool) {
@@ -1505,6 +1745,8 @@ impl Ctl {
         initial_quality: Option<i32>,
     ) {
         let page_title = take_page_title_header(&mut headers);
+        let page_thumbnail = take_page_thumbnail_header(&mut headers);
+        self.bg_idle_quit.stop();
         let url = url.trim();
         if !is_http_link(url) {
             if !standalone {
@@ -1531,6 +1773,9 @@ impl Ctl {
             }
             return;
         }
+        if !want_playlist && self.playlist_source_url.as_deref() != Some(url) {
+            self.playlist_source_url = None;
+        }
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
         }
@@ -1546,6 +1791,7 @@ impl Ctl {
             cancel: cancel.clone(),
             headers: headers.clone(),
             page_title: page_title.clone(),
+            page_thumbnail: page_thumbnail.clone(),
             force_playlist: want_playlist,
             inspection: None,
             thumb: None,
@@ -1586,12 +1832,15 @@ impl Ctl {
         target.set_video_dialog_thumbnail(slint::Image::default());
         target.set_video_dialog_show_subtitles(false);
         target.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
+        target.set_video_dialog_video_count(0);
+        target.set_video_dialog_audio_count(0);
         target.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
         target.set_video_dialog_selected_quality(0);
         target.set_video_dialog_tab(0);
         target.set_video_dialog_is_playlist(false);
         target.set_video_dialog_playlist_note(SharedString::new());
         target.set_video_dialog_has_playlist_switch(false);
+        target.set_video_dialog_has_single_video_switch(want_playlist && self.playlist_source_url.is_some());
         target.set_video_dialog_playlist_items(ModelRc::new(VecModel::default()));
         target.set_video_dialog_playlist_selected_count(0);
         target.set_video_dialog_playlist_quality(initial_quality.unwrap_or(0).clamp(0, 4));
@@ -1776,13 +2025,20 @@ impl Ctl {
             }
         }
 
+        if info.thumbnail_url.is_none()
+            && let Some(ref page_thumb) = state.page_thumbnail
+        {
+            info.thumbnail_url = Some(page_thumb.clone());
+        }
+
         ui.set_video_dialog_title(info.title.as_str().into());
         ui.set_video_dialog_extractor(info.extractor.as_str().into());
-        ui.set_video_dialog_duration(info.duration.as_str().into());
+        ui.set_video_dialog_duration(if info.is_playlist { SharedString::new() } else { info.duration.as_str().into() });
         ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
         ui.set_video_dialog_is_playlist(info.is_playlist);
         ui.set_video_dialog_playlist_note(info.playlist_note.as_str().into());
         ui.set_video_dialog_has_playlist_switch(!info.is_playlist && info.playlist_url.is_some());
+        ui.set_video_dialog_has_single_video_switch(info.is_playlist && self.playlist_source_url.is_some());
 
         let need_thumb = state.thumb.is_none();
         let cached_thumb = state.thumb.clone();
@@ -1822,9 +2078,13 @@ impl Ctl {
             ui.set_video_dialog_playlist_selected_count(count);
             ui.set_video_dialog_show_subtitles(false);
             ui.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
+            ui.set_video_dialog_video_count(0);
+            ui.set_video_dialog_audio_count(0);
             ui.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
             state.inspection = Some(info);
         } else {
+            let video_count = info.qualities.iter().filter(|q| !q.is_audio).count() as i32;
+            let audio_count = info.qualities.iter().filter(|q| q.is_audio).count() as i32;
             let q_model = VecModel::from(
                 info.qualities
                     .iter()
@@ -1832,6 +2092,7 @@ impl Ctl {
                         label: q.label.as_str().into(),
                         detail: q.detail.as_str().into(),
                         size: q.size.as_str().into(),
+                        is_audio: q.is_audio,
                     })
                     .collect::<Vec<_>>(),
             );
@@ -1839,6 +2100,11 @@ impl Ctl {
             let s_model = VecModel::from(sub_rows);
             ui.set_video_dialog_show_subtitles(show_subtitles);
             ui.set_video_dialog_qualities(ModelRc::new(q_model));
+            ui.set_video_dialog_video_count(video_count);
+            ui.set_video_dialog_audio_count(audio_count);
+            if video_count == 0 && audio_count > 0 {
+                ui.set_video_dialog_tab(1);
+            }
             ui.set_video_dialog_subtitles(ModelRc::new(s_model));
             ui.set_video_dialog_playlist_items(ModelRc::new(VecModel::default()));
             ui.set_video_dialog_playlist_selected_count(0);
@@ -2078,6 +2344,7 @@ impl Ctl {
 
     fn cancel_video_dialog(&mut self) {
         self.video_inspect_timer.stop();
+        self.playlist_source_url = None;
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
         }
@@ -2090,7 +2357,15 @@ impl Ctl {
                 let _ = vw.hide();
             }
             if self.background && !self.busy() {
-                Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.quit()));
+                // Keep the background instance warm briefly so follow-up extension clicks
+                // open the dialog in ~15ms and reuse cached video inspections.
+                self.bg_idle_quit.start(TimerMode::SingleShot, Duration::from_secs(60), || {
+                    with_ctl(|c| {
+                        if c.background && !c.busy() && !c.video_win_open {
+                            c.quit();
+                        }
+                    });
+                });
             }
         } else if let Some(ui) = self.ui.upgrade() {
             ui.set_video_dialog_open(false);
@@ -2162,6 +2437,7 @@ impl Ctl {
                 }
                 let prefs = ytdlp::VideoPrefs {
                     embed_thumbnail: true,
+                    thumbnail_url: entry.thumbnail_url.clone(),
                     cookies: cookies.clone(),
                     ..Default::default()
                 };
@@ -2202,6 +2478,7 @@ impl Ctl {
             }
             if added > 0 {
                 self.pump_queue();
+                self.load_missing_item_thumbnails();
                 let msg = if skipped > 0 {
                     format!(
                         "Added {added} video{} from playlist ({skipped} already in list)",
@@ -2242,7 +2519,9 @@ impl Ctl {
         let conns = ui.get_default_conns().clamp(1, 32);
         let embed_thumb = true;
         let embed_chapters = !info.chapters_raw.is_empty();
-        // Prefer fetching full-resolution `thumbnail_url` during download over the 480x360 preview thumbnail.
+        // Preserve the preview image for immediate display in the download row, while
+        // preferring full-resolution `thumbnail_url` when embedding cover art in the file.
+        let preview_img = state.thumb.as_deref().map(thumb_to_slint_image);
         let thumb = if info.thumbnail_url.is_some() {
             None
         } else {
@@ -2277,6 +2556,12 @@ impl Ctl {
         }
 
         let want_key = ytdlp::dedupe_key(&info.url);
+        if let Some(i) = self.finished_match(&info.url, Some(&want_key), None) {
+            let name = self.items[i].name.clone();
+            self.raise();
+            self.toast(&format!("Already downloaded {name}"));
+            return;
+        }
         if let Some(i) = self.items.iter().position(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &info.url, Some(&want_key))) {
             if self.items[i].job().is_some() {
                 self.toast("That download is already in your list");
@@ -2292,12 +2577,16 @@ impl Ctl {
             self.items[i].video_format = Some(q.format_expr.clone());
             self.items[i].video_prefs = Some(prefs);
             self.items[i].video_pre_extract = q.pre_extract.clone();
-            self.items[i].video_thumb_img = thumb.as_deref().map(thumb_to_slint_image);
+            let need_row_thumb = preview_img.is_none();
+            self.items[i].video_thumb_img = preview_img;
             self.items[i].video_thumb = thumb;
             if !state.headers.is_empty() {
                 self.items[i].headers = state.headers;
             }
             self.start(i);
+            if need_row_thumb {
+                self.load_missing_item_thumbnails();
+            }
             self.toast("Resuming download");
             return;
         }
@@ -2317,7 +2606,7 @@ impl Ctl {
             video_format: Some(q.format_expr.clone()),
             video_prefs: Some(prefs),
             video_pre_extract: q.pre_extract.clone(),
-            video_thumb_img: thumb.as_deref().map(thumb_to_slint_image),
+            video_thumb_img: preview_img.clone(),
             video_thumb: thumb,
             video_fallback_tried: false,
             headers: state.headers,
@@ -2339,6 +2628,9 @@ impl Ctl {
             self.start(0);
         } else {
             self.toast("Added to the queue");
+        }
+        if preview_img.is_none() {
+            self.load_missing_item_thumbnails();
         }
         self.refresh_stats();
         self.save_soon();
@@ -2640,11 +2932,19 @@ impl Ctl {
 
     fn handle_ipc_with_probe(&mut self, msg: ipc::Message, probed: Option<engine::Probed>) -> ipc::Reply {
         let from_extension = msg.source == Some(ipc::Source::Extension);
+        if !matches!(msg.req, ipc::Request::Ping | ipc::Request::Extractors | ipc::Request::Quit) {
+            self.bg_idle_quit.stop();
+        }
         if from_extension && let Some(ui) = self.ui.upgrade() {
             ui.set_ext_state(ExtState::Connected);
         }
         match msg.req {
-            ipc::Request::Ping => ipc::Reply { ok: true, version: Some(ipc::VERSION.into()), ..Default::default() },
+            ipc::Request::Ping => ipc::Reply {
+                ok: true,
+                version: Some(ipc::VERSION.into()),
+                theme: self.ui.upgrade().map(|ui| ui.global::<Theme>().get_mode().clamp(0, 2)),
+                ..Default::default()
+            },
             ipc::Request::Extractors => {
                 let (stamp, domains, names) = ytdlp::export_extractor_lists();
                 ipc::Reply { ok: true, stamp: Some(stamp), domains: Some(domains), names: Some(names), ..Default::default() }
@@ -2768,10 +3068,15 @@ impl Ctl {
     fn raise(&mut self) {
         let was_background = self.background;
         self.background = false;
+        self.bg_idle_quit.stop();
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
             present_slint_window(&ui);
+        }
+        if !self.thumbnails_loaded {
+            self.thumbnails_loaded = true;
+            self.load_missing_item_thumbnails();
         }
         self.maybe_show_whats_new();
         if was_background && self.cfg.ipc && update::should_check_background(&self.cfg.data_dir) {
@@ -2830,6 +3135,7 @@ impl Ctl {
     /// The window was closed: keep downloading in the background, or quit.
     /// Defers disk/process work past the hide frame so closing the window feels instant.
     fn on_window_close(&mut self) {
+        self.bg_idle_quit.stop();
         if self.ui.upgrade().is_some_and(|u| u.get_background_mode()) && self.busy() {
             self.background = true;
             let body = self.notifications().then(|| self.background_body());
@@ -3424,7 +3730,9 @@ impl App {
         {
             let weak_center = ui.as_weak();
             Timer::single_shot(Duration::from_millis(80), move || {
-                if let Some(u) = weak_center.upgrade() {
+                if let Some(u) = weak_center.upgrade()
+                    && u.window().is_visible()
+                {
                     center_window_on_monitor(u.window(), Some((init_w, init_h)));
                 }
             });
@@ -3442,7 +3750,13 @@ impl App {
             ui.set_tools_dialog_open(true);
         }
         if cfg.ipc {
-            rt.spawn_blocking(ytdlp::refresh_extractors_if_stale);
+            // Defer extractor index refresh slightly so cold-start extension clicks
+            // never contend with `yt-dlp --list-extractors` on CPU or disk I/O.
+            Timer::single_shot(Duration::from_secs(3), || {
+                with_ctl(|c| {
+                    c.rt.spawn_blocking(ytdlp::refresh_extractors_if_stale);
+                });
+            });
         }
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
@@ -3494,6 +3808,8 @@ impl App {
             update_progress_timer: Timer::default(),
             tool_progress_timer: Timer::default(),
             video_inspect_timer: Timer::default(),
+            bg_idle_quit: Timer::default(),
+            thumbnails_loaded: false,
             tools: tool_entries,
             tools_model,
             tools_prompted,
@@ -3509,6 +3825,7 @@ impl App {
             win_size: (s.window_width, s.window_height),
             video_inspect: None,
             inspect_cache: Vec::new(),
+            playlist_source_url: None,
             video_seq: 0,
             video_win: None,
             video_win_open: false,
@@ -3559,6 +3876,7 @@ impl App {
             on_toggle_video_subtitle => |c, idx| c.toggle_video_subtitle(idx);
             on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
             on_load_video_playlist => |c| c.load_video_playlist();
+            on_load_single_video => |c| c.load_single_video();
             on_toggle_playlist_item => |c, idx| c.toggle_playlist_item(idx);
             on_set_all_playlist_items => |c, v| c.set_all_playlist_items(v);
             on_submit_video_dialog => |c| c.submit_video_dialog();
@@ -3598,7 +3916,16 @@ impl App {
             with_ctl(|c| c.on_window_close());
             CloseRequestResponse::HideWindow
         });
-        ctl.borrow().load_missing_item_thumbnails();
+        // Defer history thumbnail fetches briefly and skip them while in headless
+        // background mode so cold-start video popups get full CPU and network priority.
+        Timer::single_shot(Duration::from_millis(250), || {
+            with_ctl(|c| {
+                if !c.background && !c.thumbnails_loaded {
+                    c.thumbnails_loaded = true;
+                    c.load_missing_item_thumbnails();
+                }
+            });
+        });
 
         // Window management for SDM's own header bar (no controller state involved).
         let with_win = |f: fn(&winit::window::Window)| {
@@ -3686,19 +4013,17 @@ impl App {
     }
 }
 
-/// Builds UI subtitle rows, pre-selecting English (or the first track if no English track exists).
-/// The subtitle chooser tab is hidden when no non-English tracks exist.
+/// Builds UI subtitle rows, pre-selecting all available manual subtitle tracks
+/// so every available subtitle is embedded automatically unless unchecked.
 fn build_subtitle_rows(subs: &[ytdlp::VideoSubtitleEntry]) -> (Vec<VideoSubtitleItem>, bool) {
-    let show_chooser = subs.iter().any(|s| !ytdlp::is_english_lang(&s.lang));
-    let default_idx = subs.iter().position(|s| ytdlp::is_english_lang(&s.lang)).unwrap_or(0);
+    let show_chooser = !subs.is_empty();
     let rows = subs
         .iter()
-        .enumerate()
-        .map(|(idx, s)| VideoSubtitleItem {
+        .map(|s| VideoSubtitleItem {
             lang: s.lang.as_str().into(),
             name: s.name.as_str().into(),
             exts: s.exts.as_str().into(),
-            selected: idx == default_idx,
+            selected: true,
         })
         .collect();
     (rows, show_chooser)
@@ -3913,19 +4238,19 @@ mod tests {
         assert!(!show_empty);
 
         let (en_only, show_en) = build_subtitle_rows(&[sub("en", "English"), sub("en-US", "English (US)")]);
-        assert!(!show_en);
+        assert!(show_en);
         assert!(en_only[0].selected);
-        assert!(!en_only[1].selected);
+        assert!(en_only[1].selected);
 
         let (mixed, show_mixed) = build_subtitle_rows(&[sub("es", "Spanish"), sub("en", "English")]);
         assert!(show_mixed);
-        assert!(!mixed[0].selected);
+        assert!(mixed[0].selected);
         assert!(mixed[1].selected);
 
         let (non_en_only, show_non_en) = build_subtitle_rows(&[sub("ja", "Japanese"), sub("fr", "French")]);
         assert!(show_non_en);
         assert!(non_en_only[0].selected);
-        assert!(!non_en_only[1].selected);
+        assert!(non_en_only[1].selected);
     }
 
     #[test]

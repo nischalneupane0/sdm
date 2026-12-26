@@ -4,8 +4,36 @@
 <meta charset="utf-8">
 <title>SDM Download Capture</title>
 <style>
+  @font-face {
+    font-family: "Poppins";
+    src: url("fonts/Poppins-Regular.ttf") format("truetype");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Poppins";
+    src: url("fonts/Poppins-Medium.ttf") format("truetype");
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Poppins";
+    src: url("fonts/Poppins-SemiBold.ttf") format("truetype");
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Poppins";
+    src: url("fonts/Poppins-Bold.ttf") format("truetype");
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+  }
   :root {
-    color-scheme: light dark;
+    color-scheme: dark;
     --bg: #141518;
     --surface: #22252c;
     --surface-2: #1a1c21;
@@ -26,8 +54,12 @@
     --bad-soft: rgba(251, 113, 133, 0.14);
     --shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
   @media (prefers-color-scheme: light) {
-    :root {
+    :root:not([data-theme="dark"]) {
+      color-scheme: light;
       --bg: #f3f5f8;
       --surface: #ffffff;
       --surface-2: #e8ebf1;
@@ -49,14 +81,44 @@
       --shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
     }
   }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f3f5f8;
+    --surface: #ffffff;
+    --surface-2: #e8ebf1;
+    --fg: #0f172a;
+    --dim: #475569;
+    --faint: #64748b;
+    --line: rgba(15, 23, 42, 0.11);
+    --ctl: #e6e9f0;
+    --ctl-hover: #d8dde7;
+    --ctl-line: rgba(15, 23, 42, 0.15);
+    --acc: #2563eb;
+    --acc-hover: #1d4ed8;
+    --acc-soft: rgba(37, 99, 235, 0.12);
+    --acc-text: #1d4ed8;
+    --ok: #16a34a;
+    --ok-soft: rgba(22, 163, 74, 0.12);
+    --bad: #e11d48;
+    --bad-soft: rgba(225, 29, 72, 0.1);
+    --shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  }
   * { box-sizing: border-box; }
+  html {
+    background: var(--bg);
+  }
   body {
     margin: 0;
     width: 344px;
     background: var(--bg);
     color: var(--fg);
-    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    border-radius: 14px;
+    overflow: hidden;
+    font: 400 13px/1.4 "Poppins", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
+  }
+  button, input {
+    font-family: inherit;
   }
   header {
     display: flex;
@@ -65,6 +127,7 @@
     padding: 12px 14px;
     background: var(--surface-2);
     border-bottom: 1px solid var(--line);
+    border-radius: 14px 14px 0 0;
   }
   header img {
     width: 28px;
@@ -102,7 +165,7 @@
   .card {
     background: var(--surface);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: 14px;
     box-shadow: var(--shadow);
     overflow: hidden;
   }
@@ -131,7 +194,7 @@
     align-items: center;
     gap: 9px;
     padding: 8px 9px;
-    border-radius: 9px;
+    border-radius: 10px;
     background: var(--surface-2);
     border: 1px solid var(--line);
     transition: border-color .14s, background .14s;
@@ -170,7 +233,7 @@
     padding: 6px 10px;
     font-size: 11.5px;
     font-weight: 600;
-    border-radius: 7px;
+    border-radius: 8px;
     background: var(--acc);
     color: #fff;
     border: 1px solid color-mix(in srgb, var(--acc) 70%, #fff 30%);
@@ -192,7 +255,7 @@
     width: calc(100% - 20px);
     margin: 0 10px 10px;
     padding: 7px 10px;
-    border-radius: 8px;
+    border-radius: 9px;
     border: 1px solid var(--ctl-line);
     background: var(--ctl);
     color: var(--fg);
@@ -217,7 +280,7 @@
   input[type=number] {
     width: 56px;
     padding: 4px 7px;
-    border-radius: 7px;
+    border-radius: 8px;
     border: 1px solid var(--ctl-line);
     background: var(--surface-2);
     color: var(--fg);
@@ -229,7 +292,7 @@
 
   .status {
     padding: 8px 11px;
-    border-radius: 9px;
+    border-radius: 12px;
     font-size: 11.5px;
     line-height: 1.4;
     border: 1px solid var(--line);
@@ -243,7 +306,7 @@
   .btn-test {
     width: 100%;
     padding: 8px 12px;
-    border-radius: 9px;
+    border-radius: 12px;
     border: 1px solid var(--ctl-line);
     background: var(--ctl);
     color: var(--fg);

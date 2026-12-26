@@ -323,16 +323,21 @@ pub fn uninstall_completely(data_dir: &Path, exe: Option<&Path>) -> UninstallOut
 
 macro_rules! bundled {
     ($($path:literal),* $(,)?) => {
-        &[$(($path, include_bytes!(concat!("../../../extension/", $path)) as &[u8])),*]
+        &[$(($path, include_bytes!(concat!("../../../sdm_extension/", $path)) as &[u8])),*]
     };
 }
 
 const COMMON_FILES: &[(&str, &[u8])] = bundled!(
     "common.js",
     "content.js",
+    "sniffer.js",
     "background.js",
     "popup.html",
     "popup.js",
+    "fonts/Poppins-Regular.ttf",
+    "fonts/Poppins-Medium.ttf",
+    "fonts/Poppins-SemiBold.ttf",
+    "fonts/Poppins-Bold.ttf",
     "icons/icon16.png",
     "icons/icon32.png",
     "icons/icon48.png",

@@ -141,7 +141,9 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
     };
     let msg = Message::new(req, Some(Source::Cli));
     // Already running? Hand the link (or a "bring to front") over and quit.
-    if forward(&msg, Duration::ZERO) {
+    // Skip for `--background` launches (spawned by the native host right after a failed connect):
+    // we must not raise the main window or waste a roundtrip before binding the IPC socket.
+    if (!background || url.is_some()) && forward(&msg, Duration::ZERO) {
         return Ok(());
     }
 
@@ -165,6 +167,9 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
         Ok(app) => app,
         // Another instance won the race to start: give it our request instead.
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if background && url.is_none() {
+                return Ok(());
+            }
             return if forward(&msg, Duration::from_secs(10)) { Ok(()) } else { Err(e.into()) };
         }
         Err(e) => return Err(e.into()),

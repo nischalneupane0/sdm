@@ -49,11 +49,18 @@ fn browser_extension_and_cli_requests() {
     let e = App::install(&ui2, Config { data_dir: data.to_path_buf(), ipc: true }).err().expect("only one instance");
     assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
 
-    // connection check from the extension popup
+    // connection check from the extension popup (includes the active app theme)
+    ui.global::<sdm_app::Theme>().set_mode(1);
     let r = request(&data, Message::new(Request::Ping, Some(Source::Extension)));
     assert!(r.ok);
     assert_eq!(r.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(r.theme, Some(1), "ping reply reports light theme");
     assert_eq!(ui.get_ext_state(), ExtState::Connected, "UI shows the extension as connected");
+
+    ui.global::<sdm_app::Theme>().set_mode(2);
+    let r_dark = request(&data, Message::new(Request::Ping, Some(Source::Extension)));
+    assert_eq!(r_dark.theme, Some(2), "ping reply reports dark theme");
+    ui.global::<sdm_app::Theme>().set_mode(0);
 
     // dynamic extractor list for browser extension
     let ex = request(&data, Message::new(Request::Extractors, Some(Source::Extension)));

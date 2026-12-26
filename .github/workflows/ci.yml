@@ -66,7 +66,7 @@ jobs:
         with: { node-version: 22 }
       - name: Extension tests
         if: runner.os == 'Linux'
-        run: node --test extension/test/common.test.js
+        run: node --test sdm_extension/test/common.test.js
       - name: Rust tests
         run: cargo test --workspace --locked
 

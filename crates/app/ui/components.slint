@@ -390,6 +390,86 @@ export component MenuItem inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+/// Smooth wheel/trackpad scrolling container with eased interpolation and a subtle draggable scrollbar.
+export component SmoothScroll inherits Rectangle {
+    in property <length> pad-x: 0px;
+    in property <length> pad-y: 0px;
+    in property <length> content-spacing: 0px;
+
+    property <length> total-h: content.preferred-height + root.pad-y * 2;
+    property <length> max-scroll: max(0px, root.total-h - root.height);
+    property <length> target-y: 0px;
+    property <length> clamped-target: min(root.max-scroll, max(0px, root.target-y));
+    property <length> current-y: root.clamped-target;
+    property <length> thumb-h: root.max-scroll > 0px ? max(28px, root.height * (root.height / max(1px, root.total-h))) : 0px;
+    property <length> track-h: max(1px, root.height - root.thumb-h - 8px);
+    property <bool> dragging: false;
+    property <length> drag-start-mouse-y: 0px;
+    property <length> drag-start-scroll: 0px;
+
+    animate current-y { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+    clip: true;
+
+    wheel := TouchArea {
+        width: 100%;
+        height: 100%;
+        scroll-event(event) => {
+            if (root.max-scroll <= 0px) { return reject; }
+            root.target-y = min(root.max-scroll, max(0px, root.clamped-target - event.delta-y * 1.2));
+            return accept;
+        }
+
+        content := VerticalLayout {
+            x: root.pad-x;
+            y: root.pad-y - root.current-y;
+            width: root.width - root.pad-x * 2;
+            height: self.preferred-height;
+            spacing: root.content-spacing;
+            alignment: start;
+            @children
+        }
+    }
+
+    if root.max-scroll > 0px : Rectangle {
+        x: parent.width - 10px;
+        y: 0;
+        width: 10px;
+        height: parent.height;
+        background: transparent;
+
+        sb-ta := TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.dragging = true;
+                    root.drag-start-mouse-y = self.mouse-y;
+                    root.drag-start-scroll = root.clamped-target;
+                } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.dragging = false;
+                }
+            }
+            moved => {
+                if (root.dragging && root.track-h > 0px) {
+                    root.target-y = min(
+                        root.max-scroll,
+                        max(0px, root.drag-start-scroll + (self.mouse-y - root.drag-start-mouse-y) * (root.max-scroll / root.track-h))
+                    );
+                }
+            }
+        }
+
+        Rectangle {
+            x: (sb-ta.has-hover || root.dragging) ? 2px : 4px;
+            y: 4px + (root.max-scroll > 0px ? (root.current-y / root.max-scroll) * root.track-h : 0px);
+            width: (sb-ta.has-hover || root.dragging) ? 6px : 4px;
+            height: root.thumb-h;
+            border-radius: self.width / 2;
+            background: Theme.faint.with-alpha((sb-ta.has-hover || root.dragging) ? 0.72 : 0.38);
+            animate x, width, background { duration: 120ms; }
+        }
+    }
+}
+
 /// An icon button that opens a menu of `MenuItem`s below it, aligned to its right edge.
 export component MenuButton inherits Rectangle {
     in property <image> icon;

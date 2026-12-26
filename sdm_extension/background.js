@@ -8,15 +8,36 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   const api = chrome;
   const V = SdmCommon;
 
-  // Warm settings + extractor cache on wake so tab checks are O(1); only refresh over native host if stale.
+  // Warm settings + locally cached extractors on wake so tab checks are O(1).
+  // Defer any stale native-host extractor refresh slightly so it never contends
+  // with an immediate toolbar click that just woke the service worker.
   V.getSettings().catch(() => {});
-  const extractorsReady = V.loadExtractors()
-    .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
+  let deferredSyncTimer = null;
+  function scheduleExtractorSyncIfStale(onChanged) {
+    if (!V.isExtractorsStale() || deferredSyncTimer !== null) return;
+    deferredSyncTimer = setTimeout(() => {
+      deferredSyncTimer = null;
+      if (!V.isExtractorsStale()) return;
+      V.syncExtractors()
+        .then((changed) => {
+          if (changed && typeof onChanged === 'function') onChanged();
+        })
+        .catch(() => {});
+    }, 3000);
+    if (deferredSyncTimer && typeof deferredSyncTimer.unref === 'function') deferredSyncTimer.unref();
+  }
+  const extractorsLoaded = V.loadExtractors()
+    .then(() => {
+      refreshAllTrackedTabs();
+      scheduleExtractorSyncIfStale(refreshAllTrackedTabs);
+      return true;
+    })
     .catch(() => false);
 
   const actionApi = api.action;
   const tabUrls = new Map();
   const tabMedia = new Map(); // tabId -> Map<normUrl, MediaItem>
+  let sessionMediaLoaded = false;
   const MAX_MEDIA_PER_TAB = 25;
   const MIN_DIRECT_MEDIA_BYTES = 150 * 1024;
   const MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|m4v|flv|m4a|mp3|aac|opus)(\?|#|$)/i;
@@ -106,39 +127,82 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     return out;
   }
 
+  function callAction(method, details) {
+    if (!actionApi || typeof actionApi[method] !== 'function') return;
+    try {
+      const res = actionApi[method](details);
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch (_) { /* ignore */ }
+  }
+
+  function isFacebookStoryUrl(url) {
+    try {
+      const u = new URL(url);
+      const h = u.hostname.toLowerCase();
+      return (h === 'facebook.com' || h.endsWith('.facebook.com')) && u.pathname.toLowerCase().startsWith('/stories/');
+    } catch (_) {
+      return false;
+    }
+  }
+
   function updateMediaBadge(tabId) {
     if (!actionApi) return;
     const targetUrl = tabUrls.get(tabId) || '';
     const map = tabMedia.get(tabId);
-    const count = (!V.isSupportedVideoPage(targetUrl) && map) ? map.size : 0;
+    const hasMedia = Boolean(map && map.size > 0);
+    if (!targetUrl && !hasMedia) {
+      // Service worker may have just woken up without `tabUrls` populated yet;
+      // resolve the real tab URL before overwriting per-tab popup state.
+      if (api.tabs && typeof api.tabs.get === 'function') {
+        try {
+          api.tabs.get(tabId, (tab) => {
+            void (api.runtime && api.runtime.lastError);
+            if (tab && tab.url && !tabUrls.has(tabId)) {
+              tabUrls.set(tabId, tab.url);
+              updateMediaBadge(tabId);
+            }
+          });
+        } catch (_) { /* ignore */ }
+      }
+      return;
+    }
+    const supported = V.isSupportedVideoPage(targetUrl);
+    const count = (!supported && map) ? map.size : 0;
+    const oneClick = supported || isFacebookStoryUrl(targetUrl) || hasMedia;
+    if (!oneClick && !sessionMediaLoaded) {
+      // Avoid downgrading a 1-click embedded-video tab (e.g. hdplay4u) back to
+      // popup.html while session storage is still restoring tabMedia on wake.
+      return;
+    }
+    callAction('setPopup', { tabId, popup: oneClick ? '' : 'popup.html' });
+    callAction('setTitle', { tabId, title: oneClick ? 'Open in SDM' : 'SDM' });
 
     if (typeof actionApi.setIcon === 'function' && typeof OffscreenCanvas === 'function') {
-      try {
-        if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: '' });
-      } catch (_) { /* ignore */ }
+      callAction('setBadgeText', { tabId, text: '' });
       if (count <= 0) {
-        try { actionApi.setIcon({ tabId, path: DEFAULT_ICON_PATHS }); } catch (_) { /* ignore */ }
+        callAction('setIcon', { tabId, path: DEFAULT_ICON_PATHS });
         return;
       }
       renderBadgedIcon(count)
         .then((imageData) => {
           if (!imageData) {
-            if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: String(Math.min(count, 99)) });
-            if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
-            if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
+            callAction('setBadgeText', { tabId, text: String(Math.min(count, 99)) });
+            callAction('setBadgeBackgroundColor', { tabId, color: '#e53935' });
+            callAction('setBadgeTextColor', { tabId, color: '#ffffff' });
             return;
           }
           // Re-check tab still has media before applying async icon.
           const latest = tabMedia.get(tabId);
           if (latest && latest.size > 0) {
             try {
-              actionApi.setIcon({ tabId, imageData }, () => {
-                if (api.runtime && api.runtime.lastError && typeof actionApi.setBadgeText === 'function') {
-                  actionApi.setBadgeText({ tabId, text: String(Math.min(latest.size, 99)) });
-                  if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
-                  if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
+              const res = actionApi.setIcon({ tabId, imageData }, () => {
+                if (api.runtime && api.runtime.lastError) {
+                  callAction('setBadgeText', { tabId, text: String(Math.min(latest.size, 99)) });
+                  callAction('setBadgeBackgroundColor', { tabId, color: '#e53935' });
+                  callAction('setBadgeTextColor', { tabId, color: '#ffffff' });
                 }
               });
+              if (res && typeof res.catch === 'function') res.catch(() => {});
             } catch (_) { /* ignore */ }
           }
         })
@@ -147,13 +211,11 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     }
 
     if (typeof actionApi.setBadgeText !== 'function') return;
-    try {
-      actionApi.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : '' });
-      if (count > 0) {
-        if (typeof actionApi.setBadgeBackgroundColor === 'function') actionApi.setBadgeBackgroundColor({ tabId, color: '#e53935' });
-        if (typeof actionApi.setBadgeTextColor === 'function') actionApi.setBadgeTextColor({ tabId, color: '#ffffff' });
-      }
-    } catch (_) { /* ignore */ }
+    callAction('setBadgeText', { tabId, text: count > 0 ? String(Math.min(count, 99)) : '' });
+    if (count > 0) {
+      callAction('setBadgeBackgroundColor', { tabId, color: '#e53935' });
+      callAction('setBadgeTextColor', { tabId, color: '#ffffff' });
+    }
   }
 
   function headerVal(headers, name) {
@@ -163,15 +225,58 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     return h && h.value ? String(h.value).trim() : '';
   }
 
-  function classifyMedia(url, contentType, contentLength) {
+  function normalizeMediaUrl(rawUrl) {
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return { url: rawUrl || '', wasRangeChunk: false };
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase();
+      if (host.endsWith('.fbcdn.net') || host.endsWith('.cdninstagram.com')) {
+        const hasRange = u.searchParams.has('bytestart') || u.searchParams.has('byteend');
+        if (hasRange) {
+          u.searchParams.delete('bytestart');
+          u.searchParams.delete('byteend');
+          return { url: u.href, wasRangeChunk: true };
+        }
+      }
+      return { url: rawUrl, wasRangeChunk: false };
+    } catch (_) {
+      return { url: rawUrl, wasRangeChunk: false };
+    }
+  }
+
+  function isFbcdnAudioTrack(url) {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      if (!host.endsWith('.fbcdn.net') && !host.endsWith('.cdninstagram.com')) return false;
+      const efg = u.searchParams.get('efg');
+      if (!efg || typeof atob !== 'function') return false;
+      const decoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/'));
+      let tag = '';
+      try {
+        const parsed = JSON.parse(decoded);
+        if (parsed && typeof parsed.vencode_tag === 'string') tag = parsed.vencode_tag;
+      } catch (_) {
+        tag = decoded.replace(/"video_id"\s*:\s*\d+/gi, '');
+      }
+      if (!tag) tag = decoded.replace(/"video_id"\s*:\s*\d+/gi, '');
+      return /(?:audio|heaac|aac|opus)/i.test(tag) && !/(?:h264|avc1|vp9|av01|hevc|hvc1|progressive)/i.test(tag);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function classifyMedia(url, contentType, contentLength, wasRangeChunk) {
     if (!url || !/^https?:\/\//i.test(url)) return null;
     if (SEGMENT_RE.test(url)) return null;
     const ct = (contentType || '').split(';')[0].trim().toLowerCase();
-    const isHls = /\.m3u8(\?|#|$)/i.test(url)
+    const isHls = /\.m3u8(\b|[?#/&])/i.test(url)
       || ct === 'application/vnd.apple.mpegurl'
       || ct === 'application/x-mpegurl'
-      || ct === 'audio/mpegurl';
-    const isDash = /\.mpd(\?|#|$)/i.test(url) || ct === 'application/dash+xml';
+      || ct === 'audio/mpegurl'
+      || ct === 'audio/x-mpegurl'
+      || ct === 'application/mpegurl';
+    const isDash = /\.mpd(\b|[?#/&])/i.test(url) || ct === 'application/dash+xml';
     if (isHls) return { kind: 'HLS', isStream: true, ext: 'm3u8' };
     if (isDash) return { kind: 'DASH', isStream: true, ext: 'mpd' };
 
@@ -179,20 +284,22 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     const isAudioCt = ct.startsWith('audio/');
     const extMatch = url.match(MEDIA_EXT_RE);
     if (!isVideoCt && !isAudioCt && !extMatch) return null;
-    if (contentLength > 0 && contentLength < MIN_DIRECT_MEDIA_BYTES) return null;
+    if (!wasRangeChunk && contentLength > 0 && contentLength < MIN_DIRECT_MEDIA_BYTES) return null;
     const ext = extMatch ? extMatch[1].toLowerCase() : (isAudioCt ? 'mp3' : 'mp4');
-    return { kind: ext.toUpperCase(), isStream: false, ext };
+    const isAudio = isAudioCt || isFbcdnAudioTrack(url) || (!isVideoCt && /^(?:m4a|mp3|aac|opus)$/i.test(ext));
+    return { kind: ext.toUpperCase(), isStream: false, isAudio, ext };
   }
 
   function mediaLabel(url, info) {
     try {
       const u = new URL(url);
+      const host = u.hostname.replace(/^www\./, '');
       const last = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
-      if (last && last.length > 2 && last.length <= 80 && !/^(index|playlist|master|manifest)\./i.test(last)) {
+      if (last && last.length > 2 && last.length <= 80 && !V.isGenericMediaLabel(last)) {
         return last;
       }
-      if (info.isStream) return (last || info.kind + ' stream') + ' (' + u.hostname.replace(/^www\./, '') + ')';
-      return u.hostname.replace(/^www\./, '') + ' ' + info.kind;
+      if (info.isStream) return info.kind + ' stream (' + host + ')';
+      return host + ' ' + info.kind;
     } catch (_) {
       return info.kind + ' media';
     }
@@ -200,12 +307,14 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   function recordMedia(tabId, details) {
     if (typeof tabId !== 'number' || tabId < 0) return;
-    const url = details && details.url;
+    const rawUrl = details && details.url;
+    if (!rawUrl) return;
+    const { url, wasRangeChunk } = normalizeMediaUrl(rawUrl);
     if (!url) return;
     const ct = headerVal(details.responseHeaders, 'content-type');
     const clRaw = headerVal(details.responseHeaders, 'content-length');
     const contentLength = clRaw ? parseInt(clRaw, 10) || 0 : 0;
-    const info = classifyMedia(url, ct, contentLength);
+    const info = classifyMedia(url, ct, contentLength, wasRangeChunk);
     if (!info) return;
 
     let map = tabMedia.get(tabId);
@@ -231,6 +340,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       url,
       kind: info.kind,
       isStream: info.isStream,
+      isAudio: Boolean(info.isAudio),
       ext: info.ext,
       label: mediaLabel(url, info),
       host,
@@ -243,26 +353,57 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   }
 
   // Restore per-tab detected media from session storage when the service worker wakes or reloads.
-  if (api.storage && api.storage.session) {
+  const sessionMediaReady = new Promise((resolve) => {
+    if (!api.storage || !api.storage.session) {
+      sessionMediaLoaded = true;
+      resolve();
+      return;
+    }
     try {
       api.storage.session.get(null, (all) => {
         void (api.runtime && api.runtime.lastError);
-        if (!all || typeof all !== 'object') return;
-        for (const [k, items] of Object.entries(all)) {
-          if (!k.startsWith('sdm_media_') || !Array.isArray(items) || items.length === 0) continue;
-          const tabId = parseInt(k.slice('sdm_media_'.length), 10);
-          if (!Number.isFinite(tabId) || tabId < 0) continue;
-          const map = new Map();
-          for (const it of items) {
-            if (it && it.url) map.set(it.url, it);
-          }
-          if (map.size > 0) {
-            tabMedia.set(tabId, map);
-            updateMediaBadge(tabId);
+        if (all && typeof all === 'object') {
+          for (const [k, items] of Object.entries(all)) {
+            if (!k.startsWith('sdm_media_') || !Array.isArray(items) || items.length === 0) continue;
+            const tabId = parseInt(k.slice('sdm_media_'.length), 10);
+            if (!Number.isFinite(tabId) || tabId < 0) continue;
+            const map = tabMedia.get(tabId) || new Map();
+            for (const it of items) {
+              if (it && it.url && !map.has(it.url)) map.set(it.url, it);
+            }
+            if (map.size > 0) {
+              tabMedia.set(tabId, map);
+            }
           }
         }
+        sessionMediaLoaded = true;
+        refreshAllTrackedTabs();
+        for (const tabId of tabMedia.keys()) {
+          updateMediaBadge(tabId);
+        }
+        resolve();
       });
-    } catch (_) { /* ignore */ }
+    } catch (_) {
+      sessionMediaLoaded = true;
+      resolve();
+    }
+  });
+
+  function refreshAllTrackedTabs() {
+    for (const [tabId, url] of tabUrls.entries()) {
+      if (url) updateMediaBadge(tabId);
+    }
+    if (api.tabs && typeof api.tabs.query === 'function') {
+      try {
+        api.tabs.query({ active: true }, (tabs) => {
+          void (api.runtime && api.runtime.lastError);
+          if (!Array.isArray(tabs)) return;
+          for (const tab of tabs) {
+            if (tab && typeof tab.id === 'number' && tab.url) applyTabAction(tab.id, tab.url);
+          }
+        });
+      } catch (_) { /* ignore */ }
+    }
   }
 
   function clearTabMedia(tabId) {
@@ -298,21 +439,17 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
           const p = new URL(prev);
           const n = new URL(url);
           if (p.origin !== n.origin || p.pathname !== n.pathname || p.search !== n.search) {
-            clearTabMedia(tabId);
+            tabMedia.delete(tabId);
+            persistTabMedia(tabId);
           }
         } catch (_) {
-          clearTabMedia(tabId);
+          tabMedia.delete(tabId);
+          persistTabMedia(tabId);
         }
       }
     }
-    const targetUrl = url || tabUrls.get(tabId) || '';
-    const supported = V.isSupportedVideoPage(targetUrl);
     // Always re-apply without skipping: Chrome resets per-tab popup/title
     // state back to default on every navigation commit.
-    try {
-      actionApi.setPopup({ tabId, popup: supported ? '' : 'popup.html' });
-      if (typeof actionApi.setTitle === 'function') actionApi.setTitle({ tabId, title: supported ? 'Open in SDM' : 'SDM' });
-    } catch (_) { /* ignore */ }
     updateMediaBadge(tabId);
   }
 
@@ -341,11 +478,211 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         } catch (_) { /* ignore */ }
       });
     }
+    if (typeof api.tabs.query === 'function') {
+      try {
+        api.tabs.query({ active: true }, (tabs) => {
+          void (api.runtime && api.runtime.lastError);
+          if (!Array.isArray(tabs)) return;
+          for (const tab of tabs) {
+            if (tab && typeof tab.id === 'number' && tab.url) applyTabAction(tab.id, tab.url);
+          }
+        });
+      } catch (_) { /* ignore */ }
+    }
   }
+  function recordDetectedStream(tabId, msg) {
+    if (typeof tabId !== 'number' || tabId < 0) return;
+    const url = msg && typeof msg.url === 'string' ? msg.url : '';
+    if (!url || !V.isCapturableUrl(url) || SEGMENT_RE.test(url)) return;
+    const kind = msg.kind === 'DASH' ? 'DASH' : (msg.kind === 'MP4' ? 'MP4' : 'HLS');
+    const isStream = kind !== 'MP4';
+    const ext = kind === 'DASH' ? 'mpd' : (kind === 'MP4' ? 'mp4' : 'm3u8');
+    const isMaster = isStream && Boolean(msg.isMaster);
+    const isProgressive = Boolean(msg.isProgressive);
+    const isHd = Boolean(msg.isHd);
+    const info = { kind, isStream, ext };
+
+    let map = tabMedia.get(tabId);
+    if (!map) {
+      map = new Map();
+      tabMedia.set(tabId, map);
+    }
+    const existing = map.get(url);
+    if (existing) {
+      if (isMaster && !existing.isMaster) existing.isMaster = true;
+      if (isProgressive && !existing.isProgressive) existing.isProgressive = true;
+      if (isHd && !existing.isHd) existing.isHd = true;
+      existing.at = Date.now();
+      persistTabMedia(tabId);
+      return;
+    }
+    if (map.size >= MAX_MEDIA_PER_TAB) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
+    let host = '';
+    try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) { /* ignore */ }
+    const initiator = (msg && typeof msg.initiator === 'string' && /^https?:\/\//i.test(msg.initiator))
+      ? msg.initiator
+      : '';
+    map.set(url, {
+      url,
+      kind,
+      isStream,
+      isMaster,
+      isAudio: false,
+      isProgressive,
+      isHd,
+      ext,
+      label: mediaLabel(url, info),
+      host,
+      initiator,
+      size: 0,
+      at: Date.now(),
+    });
+    persistTabMedia(tabId);
+    updateMediaBadge(tabId);
+  }
+
+  function compareMedia(a, b) {
+    if (Boolean(a.isMaster) !== Boolean(b.isMaster)) return a.isMaster ? -1 : 1;
+    if (a.isStream !== b.isStream) return a.isStream ? -1 : 1;
+    if (a.isStream && b.isStream) {
+      // Master HLS/DASH manifests are small and loaded FIRST; larger later playlists are single-level sub-playlists.
+      const aMasterName = /(?:master|manifest|playlist)\.(?:m3u8|mpd)/i.test(a.url || '');
+      const bMasterName = /(?:master|manifest|playlist)\.(?:m3u8|mpd)/i.test(b.url || '');
+      if (aMasterName !== bMasterName) return aMasterName ? -1 : 1;
+      return (a.at || 0) - (b.at || 0);
+    }
+    if (Boolean(a.isAudio) !== Boolean(b.isAudio)) return a.isAudio ? 1 : -1;
+    if (Boolean(a.isProgressive) !== Boolean(b.isProgressive)) return a.isProgressive ? -1 : 1;
+    if (Boolean(a.isHd) !== Boolean(b.isHd)) return a.isHd ? -1 : 1;
+    return (b.size || 0) - (a.size || 0) || b.at - a.at;
+  }
+
+  function getBestMedia(tabId) {
+    const map = tabMedia.get(tabId);
+    if (!map || map.size === 0) return null;
+    const sorted = Array.from(map.values()).sort(compareMedia);
+    return sorted[0] || null;
+  }
+
+  async function getBestMediaAsync(tabId) {
+    const immediate = getBestMedia(tabId);
+    if (immediate) return immediate;
+    await sessionMediaReady;
+    const restored = getBestMedia(tabId);
+    if (restored) return restored;
+    if (!api.storage || !api.storage.session) return null;
+    return new Promise((resolve) => {
+      try {
+        api.storage.session.get(mediaStorageKey(tabId), (res) => {
+          void (api.runtime && api.runtime.lastError);
+          const items = (res && res[mediaStorageKey(tabId)]) || [];
+          if (!Array.isArray(items) || items.length === 0) {
+            resolve(null);
+            return;
+          }
+          const sorted = items.slice().sort(compareMedia);
+          resolve(sorted[0] || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function queryPageVideo(tabId, timeoutMs) {
+    return new Promise((resolve) => {
+      if (!api.tabs || typeof api.tabs.sendMessage !== 'function') {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), typeof timeoutMs === 'number' ? timeoutMs : 250);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      try {
+        const cb = (res) => {
+          void (api.runtime && api.runtime.lastError);
+          done(res || null);
+        };
+        const p = api.tabs.sendMessage.length >= 4
+          ? api.tabs.sendMessage(tabId, { type: 'sdm-get-page-video' }, { frameId: 0 }, cb)
+          : api.tabs.sendMessage(tabId, { type: 'sdm-get-page-video' }, cb);
+        if (p && typeof p.then === 'function') {
+          p.then((r) => done(r || null)).catch(() => done(null));
+        }
+      } catch (_) {
+        done(null);
+      }
+    });
+  }
+
+  function isYouTubeUrl(url) {
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      return h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be' || h.endsWith('.youtu.be') || h === 'youtube-nocookie.com' || h.endsWith('.youtube-nocookie.com');
+    } catch (_) {
+      return false;
+    }
+  }
+
   if (actionApi && actionApi.onClicked) {
     actionApi.onClicked.addListener((tab) => {
       if (!tab || !V.isCapturableUrl(tab.url)) return;
-      V.openInSdm(tab.url, { incognito: Boolean(tab.incognito) }).catch(() => {});
+      const incognito = Boolean(tab.incognito);
+      const fallbackTabTitle = V.cleanPageTitle(tab.title, tab.url);
+      if (isYouTubeUrl(tab.url)) {
+        V.openInSdm(tab.url, { incognito, pageTitle: fallbackTabTitle }).catch(() => {});
+        return;
+      }
+      if (V.isSupportedVideoPage(tab.url)) {
+        queryPageVideo(tab.id).then((pageVideo) => {
+          const resolvedTitle = V.cleanPageTitle(pageVideo && pageVideo.title, tab.url) || fallbackTabTitle;
+          const pageThumbnail = (pageVideo && pageVideo.thumbnail) || '';
+          return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });
+        }).catch(() => {});
+        return;
+      }
+      const isSocialFeed = /(?:facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|reddit\.com)/i.test(tab.url);
+      const hasImmediateMedia = Boolean(getBestMedia(tab.id));
+      const pageQueryBudget = (!isSocialFeed && hasImmediateMedia && fallbackTabTitle) ? 80 : 250;
+      Promise.all([extractorsLoaded, queryPageVideo(tab.id, pageQueryBudget), getBestMediaAsync(tab.id)]).then(([, pageVideo, best]) => {
+        const resolvedTitle = V.cleanPageTitle(pageVideo && pageVideo.title, tab.url) || fallbackTabTitle;
+        const pageThumbnail = (pageVideo && pageVideo.thumbnail) || '';
+        if (V.isSupportedVideoPage(tab.url)) {
+          return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });
+        }
+        if (pageVideo && pageVideo.url && V.isCapturableUrl(pageVideo.url)) {
+          return V.openInSdm(pageVideo.url, { incognito, referrer: tab.url, pageTitle: resolvedTitle, pageThumbnail });
+        }
+        if (best && V.isCapturableUrl(best.url)) {
+          if (/tiktok\.com/i.test(tab.url)) {
+            const tm = best.url.match(/[?&](?:item_id|video_id)=(\d{17,20})/);
+            if (tm && tm[1]) {
+              return V.openInSdm('https://www.tiktok.com/@tiktok/video/' + tm[1], {
+                incognito,
+                referrer: tab.url,
+                pageTitle: resolvedTitle,
+                pageThumbnail,
+              });
+            }
+          }
+          return V.openInSdm(best.url, {
+            incognito,
+            referrer: best.initiator || tab.url,
+            pageTitle: resolvedTitle,
+            pageThumbnail,
+          });
+        }
+        return V.openInSdm(tab.url, { incognito, pageTitle: resolvedTitle, pageThumbnail });
+      }).catch(() => {});
     });
   }
 
@@ -463,12 +800,18 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         const tabId = sender && sender.tab && sender.tab.id;
         const url = msg.url || (sender && sender.tab && sender.tab.url) || '';
         applyTabAction(tabId, url);
-        extractorsReady
-          .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
-          .then((changed) => {
-            if (changed) applyTabAction(tabId, url);
+        extractorsLoaded
+          .then(() => {
+            applyTabAction(tabId, url);
+            scheduleExtractorSyncIfStale(() => applyTabAction(tabId, url));
           })
           .catch(() => {});
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'sdm-record-stream') {
+        const tabId = sender && sender.tab && sender.tab.id;
+        recordDetectedStream(tabId, msg);
         sendResponse({ ok: true });
         return;
       }
@@ -476,10 +819,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         const tabId = msg.tabId;
         const map = tabMedia.get(tabId);
         if (map && map.size > 0) {
-          const items = Array.from(map.values()).sort((a, b) => {
-            if (a.isStream !== b.isStream) return a.isStream ? -1 : 1;
-            return (b.size || 0) - (a.size || 0) || b.at - a.at;
-          });
+          const items = Array.from(map.values()).sort(compareMedia);
           sendResponse({ items });
           return;
         }

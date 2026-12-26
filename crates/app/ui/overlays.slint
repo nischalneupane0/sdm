@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { IconButton, Button, Entry, Segmented, Card, Toggle, ProgressBar } from "components.slint";
+import { IconButton, Button, Entry, Segmented, Card, Toggle, ProgressBar, SmoothScroll } from "components.slint";
 import { VideoQualityOption, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState } from "types.slint";
 
 /// "New download" dialog.
@@ -27,7 +27,7 @@ export component AddDialog inherits Rectangle {
 
     Rectangle {
         background: #000000;
-        opacity: 0.45 * root.p;
+        opacity: 0.28 * root.p;
         TouchArea { enabled: root.open; clicked => { root.close(); } }
     }
 
@@ -162,6 +162,8 @@ export component VideoDialogPanel inherits Rectangle {
     in property <string> live-badge;
     in property <image> thumbnail;
     in property <[VideoQualityOption]> qualities;
+    in property <int> video-count: 0;
+    in property <int> audio-count: 0;
     in-out property <int> selected-quality: 0;
     in property <[VideoSubtitleItem]> subtitles;
     in property <bool> show-subtitles: false;
@@ -169,6 +171,7 @@ export component VideoDialogPanel inherits Rectangle {
     in property <bool> is-playlist: false;
     in property <string> playlist-note;
     in property <bool> has-playlist-switch: false;
+    in property <bool> has-single-video-switch: false;
     in property <[PlaylistVideoItem]> playlist-items;
     in property <int> playlist-selected-count: 0;
     in-out property <int> playlist-quality: 0;
@@ -181,11 +184,13 @@ export component VideoDialogPanel inherits Rectangle {
     callback toggle-subtitle(int);
     callback set-all-subtitles(bool);
     callback load-playlist();
+    callback load-single-video();
     callback toggle-playlist-item(int);
     callback set-all-playlist-items(bool);
     callback submit();
     callback begin-drag();
     callback minimize();
+    callback toggle-max();
 
     background: Theme.window;
 
@@ -205,6 +210,18 @@ export component VideoDialogPanel inherits Rectangle {
 
             Rectangle {
                 height: 34px;
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.is-playlist ? "Playlist Download Options" : "Video Download Options";
+                    color: Theme.fg;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
                 HorizontalLayout {
                     spacing: 8px;
                     if root.extractor != "" : Rectangle {
@@ -215,20 +232,26 @@ export component VideoDialogPanel inherits Rectangle {
                         background: Theme.accent.with-alpha(0.16);
                         ext-lbl := Text { text: root.extractor; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                     }
-                    if root.extractor == "" : Rectangle { width: 34px; }
-                    Text { text: root.is-playlist ? "Playlist Download Options" : "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                    Rectangle { horizontal-stretch: 1; }
                     if root.window-controls : IconButton {
                         icon: @image-url("icons/minimize.svg");
                         tip: "Minimize";
                         clicked => { root.minimize(); }
                     }
-                    IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                    if root.window-controls : IconButton {
+                        icon: @image-url("icons/maximize.svg");
+                        tip: "Maximize";
+                        icon-size: 13px;
+                        clicked => { root.toggle-max(); }
+                    }
+                    IconButton { icon: @image-url("icons/x.svg"); tip: "Close"; clicked => { root.close(); } }
                 }
                 // Keep the drag region above the title/badge, but outside the
-                // two window buttons. Native dragging starts on mouse-down.
+                // window buttons. Native dragging starts on mouse-down.
                 if root.window-controls : TouchArea {
-                    width: parent.width - 84px;
+                    width: parent.width - 126px;
                     height: parent.height;
+                    double-clicked => { root.toggle-max(); }
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                             root.begin-drag();
@@ -361,7 +384,7 @@ export component VideoDialogPanel inherits Rectangle {
                                     source: @image-url("icons/video.svg");
                                     colorize: Theme.dim;
                                 }
-                                if root.duration != "" : Rectangle {
+                                if !root.is-playlist && root.duration != "" : Rectangle {
                                     x: parent.width - dur-lbl.preferred-width - 14px;
                                     y: parent.height - 24px;
                                     width: dur-lbl.preferred-width + 10px;
@@ -376,7 +399,12 @@ export component VideoDialogPanel inherits Rectangle {
                                 spacing: 5px;
                                 alignment: center;
                                 Text { text: root.title; color: Theme.fg; font-size: 15px; font-weight: 700; wrap: word-wrap; max-height: 44px; overflow: elide; }
-                                if root.is-playlist && root.playlist-note != "" : Text { text: root.playlist-note; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
+                                if root.is-playlist && (root.playlist-note != "" || root.has-single-video-switch) : HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    if root.playlist-note != "" : Text { text: root.playlist-note; color: Theme.accent; font-size: 12px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                                    if root.has-single-video-switch : Button { height: 26px; text: "Single Video"; clicked => { root.load-single-video(); } }
+                                }
                                 if !root.is-playlist && root.live-badge != "" : Text { text: root.live-badge; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
                                 if !root.is-playlist && root.has-playlist-switch : HorizontalLayout {
                                     spacing: 8px;
@@ -388,9 +416,10 @@ export component VideoDialogPanel inherits Rectangle {
                         }
                     }
 
-                    if !root.is-playlist && root.show-subtitles : Segmented {
+                    if !root.is-playlist : Segmented {
                         options: [
-                            "Quality (" + root.qualities.length + ")",
+                            "Videos (" + root.video-count + ")",
+                            "Audios (" + root.audio-count + ")",
                             "Subtitles (" + root.subtitles.length + ")"
                         ];
                         current <=> root.tab;
@@ -400,15 +429,25 @@ export component VideoDialogPanel inherits Rectangle {
                         vertical-stretch: 1;
                         clip: true;
 
-                        if !root.show-subtitles || root.tab == 0 : VerticalLayout {
-                            Flickable {
+                        if root.tab == 0 : VerticalLayout {
+                            if root.video-count == 0 : VerticalLayout {
                                 vertical-stretch: 1;
-                                content-height: qlist.preferred-height;
-                                qlist := VerticalLayout {
-                                    for q[i] in root.qualities : Rectangle {
-                                        height: 46px;
+                                alignment: center;
+                                Text {
+                                    text: "No video streams available";
+                                    color: Theme.dim;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            if root.video-count > 0 : SmoothScroll {
+                                vertical-stretch: 1;
+                                for q[i] in root.qualities : Rectangle {
+                                        visible: !q.is-audio;
+                                        height: !q.is-audio ? 46px : 0px;
+                                        clip: true;
                                         background: root.selected-quality == i ? Theme.selected : qta.has-hover ? Theme.hover : transparent;
-                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        if i > 0 && !q.is-audio : Rectangle { y: 0; height: 1px; background: Theme.separator; }
                                         HorizontalLayout {
                                             padding-left: 14px;
                                             padding-right: 14px;
@@ -440,14 +479,78 @@ export component VideoDialogPanel inherits Rectangle {
                                                 horizontal-alignment: right;
                                             }
                                         }
-                                        qta := TouchArea { clicked => { root.selected-quality = i; } }
+                                        qta := TouchArea { enabled: !q.is-audio; clicked => { root.selected-quality = i; } }
                                     }
-                                }
                             }
                         }
 
-                        if root.show-subtitles && root.tab == 1 : VerticalLayout {
-                            HorizontalLayout {
+                        if root.tab == 1 : VerticalLayout {
+                            if root.audio-count == 0 : VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: "No separate audio streams available";
+                                    color: Theme.dim;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            if root.audio-count > 0 : SmoothScroll {
+                                vertical-stretch: 1;
+                                for q[i] in root.qualities : Rectangle {
+                                        visible: q.is-audio;
+                                        height: q.is-audio ? 46px : 0px;
+                                        clip: true;
+                                        background: root.selected-quality == i ? Theme.selected : ata.has-hover ? Theme.hover : transparent;
+                                        if i > root.video-count && q.is-audio : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    border-radius: 8px;
+                                                    border-width: 2px;
+                                                    border-color: root.selected-quality == i ? Theme.accent : Theme.dim;
+                                                    if root.selected-quality == i : Rectangle { x: 4px; y: 4px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Text { text: q.label; color: Theme.fg; font-size: 13px; font-weight: root.selected-quality == i ? 700 : 500; overflow: elide; }
+                                                Text { text: q.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
+                                            }
+                                            Text {
+                                                text: q.size;
+                                                color: (q.size == "Calculating…" || q.size == "Size unknown") ? Theme.dim : Theme.fg;
+                                                font-size: 13px;
+                                                font-weight: (q.size == "Calculating…" || q.size == "Size unknown") ? 500 : 600;
+                                                vertical-alignment: center;
+                                                min-width: 82px;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+                                        ata := TouchArea { enabled: q.is-audio; clicked => { root.selected-quality = i; } }
+                                    }
+                            }
+                        }
+
+                        if root.tab == 2 : VerticalLayout {
+                            if root.subtitles.length == 0 : VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: "No subtitles available for this video";
+                                    color: Theme.dim;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            if root.subtitles.length > 0 : HorizontalLayout {
                                 padding: 10px;
                                 padding-left: 14px;
                                 padding-right: 14px;
@@ -456,12 +559,10 @@ export component VideoDialogPanel inherits Rectangle {
                                 Button { text: "Clear"; clicked => { root.set-all-subtitles(false); } }
                                 Rectangle { horizontal-stretch: 1; }
                             }
-                            Rectangle { height: 1px; background: Theme.separator; }
-                            Flickable {
+                            if root.subtitles.length > 0 : Rectangle { height: 1px; background: Theme.separator; }
+                            if root.subtitles.length > 0 : SmoothScroll {
                                 vertical-stretch: 1;
-                                content-height: slist.preferred-height;
-                                slist := VerticalLayout {
-                                    for s[i] in root.subtitles : Rectangle {
+                                for s[i] in root.subtitles : Rectangle {
                                         height: 40px;
                                         background: sta.has-hover ? Theme.hover : transparent;
                                         if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
@@ -485,7 +586,6 @@ export component VideoDialogPanel inherits Rectangle {
                                         }
                                         sta := TouchArea { clicked => { root.toggle-subtitle(i); } }
                                     }
-                                }
                             }
                         }
                     }
@@ -524,11 +624,9 @@ export component VideoDialogPanel inherits Rectangle {
                                 }
                             }
                             Rectangle { height: 1px; background: Theme.separator; }
-                            Flickable {
+                            SmoothScroll {
                                 vertical-stretch: 1;
-                                content-height: plist.preferred-height;
-                                plist := VerticalLayout {
-                                    for item[i] in root.playlist-items : Rectangle {
+                                for item[i] in root.playlist-items : Rectangle {
                                         height: 54px;
                                         background: pta.has-hover ? Theme.hover : transparent;
                                         if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
@@ -598,7 +696,6 @@ export component VideoDialogPanel inherits Rectangle {
                                         }
                                         pta := TouchArea { clicked => { root.toggle-playlist-item(i); } }
                                     }
-                                }
                             }
                         }
                     }
@@ -636,6 +733,8 @@ export component VideoDialog inherits Rectangle {
     in property <string> live-badge;
     in property <image> thumbnail;
     in property <[VideoQualityOption]> qualities;
+    in property <int> video-count: 0;
+    in property <int> audio-count: 0;
     in-out property <int> selected-quality: 0;
     in property <[VideoSubtitleItem]> subtitles;
     in property <bool> show-subtitles: false;
@@ -643,6 +742,7 @@ export component VideoDialog inherits Rectangle {
     in property <bool> is-playlist: false;
     in property <string> playlist-note;
     in property <bool> has-playlist-switch: false;
+    in property <bool> has-single-video-switch: false;
     in property <[PlaylistVideoItem]> playlist-items;
     in property <int> playlist-selected-count: 0;
     in-out property <int> playlist-quality: 0;
@@ -655,6 +755,7 @@ export component VideoDialog inherits Rectangle {
     callback toggle-subtitle(int);
     callback set-all-subtitles(bool);
     callback load-playlist();
+    callback load-single-video();
     callback toggle-playlist-item(int);
     callback set-all-playlist-items(bool);
     callback submit();
@@ -665,7 +766,7 @@ export component VideoDialog inherits Rectangle {
 
     Rectangle {
         background: #000000;
-        opacity: 0.45 * root.p;
+        opacity: 0.28 * root.p;
         TouchArea { enabled: root.open; clicked => { root.close(); } }
     }
 
@@ -702,6 +803,8 @@ export component VideoDialog inherits Rectangle {
             live-badge: root.live-badge;
             thumbnail: root.thumbnail;
             qualities: root.qualities;
+            video-count: root.video-count;
+            audio-count: root.audio-count;
             selected-quality <=> root.selected-quality;
             subtitles: root.subtitles;
             show-subtitles: root.show-subtitles;
@@ -709,6 +812,7 @@ export component VideoDialog inherits Rectangle {
             is-playlist: root.is-playlist;
             playlist-note: root.playlist-note;
             has-playlist-switch: root.has-playlist-switch;
+            has-single-video-switch: root.has-single-video-switch;
             playlist-items: root.playlist-items;
             playlist-selected-count: root.playlist-selected-count;
             playlist-quality <=> root.playlist-quality;
@@ -720,6 +824,7 @@ export component VideoDialog inherits Rectangle {
             toggle-subtitle(i) => { root.toggle-subtitle(i); }
             set-all-subtitles(v) => { root.set-all-subtitles(v); }
             load-playlist => { root.load-playlist(); }
+            load-single-video => { root.load-single-video(); }
             toggle-playlist-item(i) => { root.toggle-playlist-item(i); }
             set-all-playlist-items(v) => { root.set-all-playlist-items(v); }
             submit => { root.submit(); }
@@ -852,7 +957,7 @@ export component UninstallDialog inherits Rectangle {
 
     Rectangle {
         background: #000000;
-        opacity: 0.45 * root.p;
+        opacity: 0.28 * root.p;
         TouchArea { enabled: root.open; clicked => { root.close(); } }
     }
 
@@ -908,7 +1013,7 @@ export component DeleteDialog inherits Rectangle {
 
     Rectangle {
         background: #000000;
-        opacity: 0.45 * root.p;
+        opacity: 0.28 * root.p;
         TouchArea { enabled: root.open; clicked => { root.close(); } }
     }
 
@@ -999,7 +1104,7 @@ export component UpdatedDialog inherits Rectangle {
 
     Rectangle {
         background: #000000;
-        opacity: 0.45 * root.p;
+        opacity: 0.28 * root.p;
         TouchArea { enabled: root.open; clicked => { root.close(); } }
     }
 
@@ -1074,12 +1179,9 @@ export component UpdatedDialog inherits Rectangle {
                     Card {
                         height: min(240px, notes.preferred-height + 24px);
                         clip: true;
-                        Flickable {
-                            x: 14px;
-                            y: 12px;
-                            width: parent.width - 28px;
-                            height: parent.height - 24px;
-                            content-height: notes.preferred-height;
+                        SmoothScroll {
+                            pad-x: 14px;
+                            pad-y: 12px;
                             notes := Text {
                                 width: parent.width;
                                 text: root.changelog;

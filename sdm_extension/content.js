@@ -144,6 +144,22 @@
   }
 
   reportTopUrl(true);
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== window || !e.data || e.data.__sdm_stream !== true) return;
+    const url = typeof e.data.url === 'string' ? e.data.url : '';
+    if (!isCapturableUrl(url)) return;
+    notifyBackground({
+      type: 'sdm-record-stream',
+      url,
+      kind: e.data.kind === 'DASH' ? 'DASH' : (e.data.kind === 'MP4' ? 'MP4' : 'HLS'),
+      isMaster: Boolean(e.data.isMaster),
+      isProgressive: Boolean(e.data.isProgressive),
+      isHd: Boolean(e.data.isHd),
+      initiator: typeof e.data.initiator === 'string' && isCapturableUrl(e.data.initiator) ? e.data.initiator : location.href,
+    });
+  }, false);
+
   if (window === window.top) {
     if (typeof navigation !== 'undefined' && typeof navigation.addEventListener === 'function') {
       navigation.addEventListener('navigatesuccess', () => reportTopUrl(false));
@@ -153,6 +169,423 @@
     window.addEventListener('popstate', () => reportTopUrl(false), true);
     window.addEventListener('hashchange', () => reportTopUrl(false), true);
     window.addEventListener('yt-navigate-finish', () => reportTopUrl(true), true);
+
+    function findActiveVideo() {
+      const videos = Array.from(document.querySelectorAll('video'));
+      let best = null;
+      let bestScore = 0;
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      for (const v of videos) {
+        const r = v.getBoundingClientRect();
+        const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        const area = ix * iy;
+        if (area <= 0) continue;
+        const playing = !v.paused && v.currentTime > 0 ? 1.5 : 1;
+        const score = area * playing;
+        if (score > bestScore) {
+          bestScore = score;
+          best = v;
+        }
+      }
+      return best;
+    }
+
+    function findCardContainer(videoEl) {
+      if (!videoEl || !videoEl.closest) return null;
+      return videoEl.closest(
+        '[data-e2e="recommend-list-item-container"], [data-e2e="feed-video"], [data-e2e="browse-video"], shreddit-post, article'
+      );
+    }
+
+    function extractTikTokVideoId(el) {
+      if (!el) return '';
+      const candidates = [
+        el.id,
+        el.getAttribute && el.getAttribute('data-id'),
+        el.getAttribute && el.getAttribute('data-aweme-id'),
+        el.getAttribute && el.getAttribute('data-video-id'),
+        el.getAttribute && el.getAttribute('data-item-id'),
+      ];
+      for (const raw of candidates) {
+        if (!raw) continue;
+        const m = String(raw).match(/(?:^|[^0-9])(\d{17,20})(?:[^0-9]|$)/);
+        if (m) return m[1];
+      }
+      return '';
+    }
+
+    function findTikTokHandle(handleScope) {
+      if (!handleScope || !handleScope.querySelector) return 'tiktok';
+      const uidEl = handleScope.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="browse-username"]');
+      if (uidEl && uidEl.textContent) {
+        const clean = uidEl.textContent.trim().replace(/^@/, '').replace(/[^a-zA-Z0-9._-]/g, '');
+        if (clean) return clean;
+      }
+      const authorLink = handleScope.querySelector('a[href^="/@"]');
+      if (authorLink) {
+        const hm = (authorLink.getAttribute('href') || '').match(/^\/@([^/?#]+)/);
+        if (hm && hm[1]) return hm[1];
+      }
+      return 'tiktok';
+    }
+
+    function extractTikTokUrl(videoEl, container) {
+      let node = videoEl;
+      for (let i = 0; i < 20 && node && node !== document.body; i++) {
+        if (node.querySelectorAll && i > 0 && node.querySelectorAll('video').length > 1) break;
+        if (node.querySelector) {
+          const link = node.querySelector('a[href*="/video/"], a[href*="/photo/"]');
+          if (link && link.href && isCapturableUrl(link.href)) {
+            return link.href.split('?')[0];
+          }
+          // Check node itself and any descendant wrapper/data element carrying a TikTok video ID.
+          let vidId = extractTikTokVideoId(node);
+          if (!vidId) {
+            const idEl = node.querySelector('[id^="xgwrapper-"], [data-aweme-id], [data-video-id], [data-item-id], [data-id]');
+            if (idEl) vidId = extractTikTokVideoId(idEl);
+          }
+          if (vidId) {
+            const handle = findTikTokHandle(container || node.parentElement || document);
+            return 'https://www.tiktok.com/@' + handle + '/video/' + vidId;
+          }
+        }
+        node = node.parentElement;
+      }
+
+      // Check overlapping xgwrapper elements on the page (handles sibling/portal layouts).
+      if (videoEl && videoEl.getBoundingClientRect) {
+        const vr = videoEl.getBoundingClientRect();
+        let bestId = '';
+        let bestArea = 0;
+        for (const el of document.querySelectorAll('[id^="xgwrapper-"], [data-aweme-id], [data-video-id], [data-item-id]')) {
+          const id = extractTikTokVideoId(el);
+          if (!id) continue;
+          const r = el.getBoundingClientRect();
+          const ix = Math.max(0, Math.min(r.right, vr.right) - Math.max(r.left, vr.left));
+          const iy = Math.max(0, Math.min(r.bottom, vr.bottom) - Math.max(r.top, vr.top));
+          const area = ix * iy;
+          if (area > bestArea) {
+            bestArea = area;
+            bestId = id;
+          }
+        }
+        if (bestId) {
+          return 'https://www.tiktok.com/@' + findTikTokHandle(container || document) + '/video/' + bestId;
+        }
+      }
+
+      for (const src of [videoEl && videoEl.currentSrc, videoEl && videoEl.src]) {
+        if (!src) continue;
+        const pm = String(src).match(/[?&](?:item_id|video_id)=(\d{17,20})/);
+        if (pm) return 'https://www.tiktok.com/@tiktok/video/' + pm[1];
+      }
+      return '';
+    }
+
+    function decodeFacebookStoryHints() {
+      const hints = [];
+      const segs = location.pathname.split('/').filter(Boolean);
+      for (let i = segs.length - 1; i >= 1; i--) {
+        let seg = segs[i];
+        try { seg = decodeURIComponent(seg); } catch (_) { /* ignore */ }
+        if (seg.length >= 6) {
+          hints.push(seg);
+          try {
+            const decoded = atob(seg.replace(/-/g, '+').replace(/_/g, '/'));
+            const numMatch = decoded.match(/(\d{10,22})/);
+            if (numMatch && numMatch[1]) hints.push(numMatch[1]);
+          } catch (_) { /* ignore */ }
+        }
+      }
+      return hints;
+    }
+
+    function extractFacebookStoryMp4(videoEl) {
+      for (const src of [videoEl && videoEl.currentSrc, videoEl && videoEl.src]) {
+        if (src && isCapturableUrl(src)) return src;
+      }
+      const hints = decodeFacebookStoryHints();
+      // Synchronously query sniffer.js's retained GraphQL story payloads via shared DOM dataset
+      // (CustomEvent.detail doesn't cross Chrome's ISOLATED <-> MAIN worlds).
+      try {
+        const root = document.documentElement;
+        if (root && root.dataset) {
+          root.dataset.sdmFbHints = JSON.stringify(hints);
+          delete root.dataset.sdmFbUrl;
+          window.dispatchEvent(new Event('__sdm_query_fb_story'));
+          const foundUrl = root.dataset.sdmFbUrl || '';
+          delete root.dataset.sdmFbHints;
+          delete root.dataset.sdmFbUrl;
+          if (foundUrl && isCapturableUrl(foundUrl)) return foundUrl;
+        }
+      } catch (_) { /* ignore */ }
+
+      if (hints.length === 0) return '';
+      const keys = ['"progressive_url":"', '"browser_native_hd_url":"', '"playable_url_quality_hd":"', '"browser_native_sd_url":"', '"playable_url":"'];
+      const scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
+      for (const hint of hints) {
+        for (const sc of scripts) {
+          const txt = sc.textContent || '';
+          if (txt.length < 100 || !txt.includes('fbcdn.net') || !txt.includes(hint)) continue;
+          const pos = Math.max(0, txt.indexOf(hint) - 4000);
+          for (const key of keys) {
+            const idx = txt.indexOf(key, pos);
+            if (idx === -1) continue;
+            const start = idx + key.length;
+            const end = txt.indexOf('"', start);
+            if (end === -1 || end - start > 2500) continue;
+            const raw = txt.slice(start, end).replace(/\\\//g, '/').replace(/\\u0025/gi, '%').replace(/\\u0026/gi, '&');
+            if (isCapturableUrl(raw)) return raw;
+          }
+        }
+      }
+      return '';
+    }
+
+    function findPermalinkInContainer(videoEl) {
+      const host = (location.hostname || '').toLowerCase();
+      if (host.includes('facebook.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
+        return extractFacebookStoryMp4(videoEl);
+      }
+      if (!videoEl) return '';
+      const container = findCardContainer(videoEl);
+
+      if (host.includes('tiktok.com')) {
+        return extractTikTokUrl(videoEl, container);
+      }
+
+      if (host.includes('reddit.com') && container && container.getAttribute) {
+        const perm = container.getAttribute('permalink');
+        if (perm) {
+          try {
+            const full = new URL(perm, location.origin).href;
+            if (isCapturableUrl(full)) return full;
+          } catch (_) { /* ignore */ }
+        }
+      }
+
+      let selector = '';
+      if (host.includes('facebook.com')) {
+        selector = 'a[href*="/reel/"], a[href*="/watch/?v="], a[href*="/videos/"], a[href*="/share/v/"], a[href*="/share/r/"], a[href*="/video/"]';
+      } else if (host.includes('instagram.com')) {
+        if (location.pathname.toLowerCase().startsWith('/stories/')) {
+          return location.href.split('?')[0];
+        }
+        selector = 'a[href*="/reel/"], a[href*="/p/"], a[href*="/tv/"], a[href*="/stories/"]';
+      } else if (host.includes('x.com') || host.includes('twitter.com')) {
+        selector = 'a[href*="/status/"]';
+      } else if (host.includes('reddit.com')) {
+        selector = 'a[href*="/comments/"]';
+      }
+      if (!selector) return '';
+
+      let node = videoEl;
+      for (let i = 0; i < 15 && node; i++) {
+        const link = node.querySelector && node.querySelector(selector);
+        if (link && link.href && isCapturableUrl(link.href)) {
+          return link.href;
+        }
+        if (container && node === container) break;
+        node = node.parentElement;
+      }
+
+      const ogUrl = document.querySelector('meta[property="og:url"]');
+      if (ogUrl && ogUrl.content && isCapturableUrl(ogUrl.content)) {
+        return ogUrl.content;
+      }
+      return '';
+    }
+
+    const BARE_SITE_TITLE_RE = /^(?:facebook|facebook watch|watch|reels|tiktok|tiktok\s*[-|–—]\s*make your day|instagram|x|twitter|youtube|reddit|home)$/i;
+    const FB_UI_NOISE_RE = /^(?:like|comment|share|follow|following|send|more|see more|see less|original audio|audio|reels?|watch|sponsored|suggested for you|add a comment|write a comment|reply|hide|save|saved|copy link|\d+(?:\.\d+)?[kmb]?|\d+:\d+|·|•|verified account|verified)$/i;
+
+    function escapeRe(s) {
+      return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function stripSiteSuffix(t) {
+      const candidates = [];
+      const ogSite = document.querySelector('meta[property="og:site_name"], meta[name="application-name"]');
+      if (ogSite && ogSite.content) {
+        const s = String(ogSite.content).trim();
+        if (s.length >= 2) candidates.push(s);
+      }
+      const host = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+      const label = host.split('.')[0] || '';
+      if (label.length >= 3) candidates.push(label);
+
+      let out = t;
+      for (const site of candidates) {
+        const re = new RegExp('\\s*[-|–—·•]\\s*' + escapeRe(site) + '\\s*$', 'i');
+        const next = out.replace(re, '').trim();
+        if (next && next.length >= 2 && !BARE_SITE_TITLE_RE.test(next)) {
+          out = next;
+        }
+      }
+      return out;
+    }
+
+    function cleanTitle(s) {
+      let t = String(s || '')
+        .replace(/\s+/g, ' ')
+        .replace(/\s*(?:\.{2,}|…)?\s*(?:see more|see less)\s*$/i, '')
+        .replace(/\s*(?:\.{3,}|…)\s*$/, '')
+        .trim();
+      if (!t) return '';
+      t = t.replace(/^\(\d+\+?\)\s*/, '').trim();
+      if (!t || BARE_SITE_TITLE_RE.test(t)) return '';
+      const stripped = t.replace(/\s*[-|–—]\s*(?:facebook|tiktok|instagram|youtube|reddit|twitter|x)\s*$/i, '').trim();
+      if (stripped && !BARE_SITE_TITLE_RE.test(stripped)) t = stripped;
+      t = stripSiteSuffix(t);
+      if (BARE_SITE_TITLE_RE.test(t)) return '';
+      if (t.length > 100) {
+        const cut = t.slice(0, 100);
+        const lastSpace = cut.lastIndexOf(' ');
+        t = (lastSpace > 60 ? cut.slice(0, lastSpace) : cut).trim();
+      }
+      return t;
+    }
+
+    function isInsideUiChrome(el) {
+      if (!el || !el.closest) return false;
+      return Boolean(el.closest('[role="navigation"], [role="banner"], [role="toolbar"], [aria-label*="Like"], [aria-label*="Comment"], [aria-label*="Share"], [aria-label*="Audio"], [aria-label*="Follow"]'));
+    }
+
+    function findFacebookReelTitle(videoEl, container) {
+      const candidates = [];
+      let authorFallback = '';
+
+      // Walk upward from the active <video> so we match the current reel's overlay
+      // container (Facebook Reels doesn't use <article> or a fixed data-e2e wrapper).
+      let node = videoEl;
+      for (let i = 0; i < 20 && node && node !== document.body; i++) {
+        if (node.querySelectorAll) {
+          // Stop climbing if this ancestor contains multiple distinct videos and we already have a caption.
+          if (candidates.length > 0 && node.querySelectorAll('video').length > 1) break;
+
+          const msg = node.querySelector('[data-ad-preview="message"], [data-ad-comet-preview="message"]');
+          if (msg) {
+            const t = cleanTitle(msg.textContent);
+            if (t) return t;
+          }
+
+          for (const el of node.querySelectorAll('[dir="auto"], span[class]')) {
+            if (isInsideUiChrome(el)) continue;
+            // Skip nested elements whose parent is also a caption block with more text.
+            if (el.children && el.children.length > 3) continue;
+            const raw = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (raw.length < 4 || FB_UI_NOISE_RE.test(raw)) continue;
+            if (/^[\d.,\s:kmbKMB·•]+$/.test(raw)) continue;
+            // Skip pure "Original audio" strings with creator name after them only if short.
+            const t = cleanTitle(raw);
+            if (!t) continue;
+            // A real caption usually has spaces and isn't just a short button/handle label.
+            const inLinkOrHeading = el.closest && el.closest('h1, h2, h3, strong, a[role="link"][href*="/profile"], a[role="link"][href*="facebook.com/"]');
+            if (inLinkOrHeading) {
+              if (!authorFallback && t.length >= 3 && t.length <= 60) authorFallback = t;
+              continue;
+            }
+            if (t.length >= 10 && /\s/.test(t)) {
+              candidates.push(t);
+            } else if (!authorFallback && t.length >= 4) {
+              authorFallback = t;
+            }
+          }
+
+          if (candidates.length > 0) {
+            // Return the longest clean caption found at the closest enclosing reel container.
+            candidates.sort((a, b) => b.length - a.length);
+            return candidates[0];
+          }
+        }
+        if (container && node === container) break;
+        node = node.parentElement;
+      }
+
+      // Check Facebook's og:description / meta description on direct /reel/<id> pages.
+      const metaDesc = document.querySelector('meta[property="og:description"], meta[name="description"]');
+      if (metaDesc && metaDesc.content) {
+        const t = cleanTitle(metaDesc.content);
+        if (t) return t;
+      }
+
+      return authorFallback || '';
+    }
+
+    function findActiveVideoTitle(videoEl) {
+      const host = (location.hostname || '').toLowerCase();
+      const container = findCardContainer(videoEl);
+
+      if (host.includes('tiktok.com') && videoEl) {
+        let node = videoEl;
+        for (let i = 0; i < 15 && node; i++) {
+          if (node.querySelector) {
+            const desc = node.querySelector('[data-e2e="video-desc"], [data-e2e="browse-video-desc"]');
+            if (desc) {
+              const t = cleanTitle(desc.textContent);
+              if (t) return t;
+            }
+          }
+          if (container && node === container) break;
+          node = node.parentElement;
+        }
+        const uidScope = container || document;
+        const uidEl = uidScope.querySelector && uidScope.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="browse-username"]');
+        if (uidEl && uidEl.textContent) {
+          const t = cleanTitle(uidEl.textContent);
+          if (t) return t;
+        }
+      }
+
+      if (host.includes('facebook.com') && videoEl) {
+        const fbTitle = findFacebookReelTitle(videoEl, container);
+        if (fbTitle) return fbTitle;
+      }
+
+      if (host.includes('instagram.com') && location.pathname.toLowerCase().startsWith('/stories/')) {
+        const parts = location.pathname.split('/').filter(Boolean);
+        if (parts.length >= 2 && parts[1] && parts[1] !== 'highlights') {
+          return cleanTitle(parts[1] + ' Story');
+        }
+      }
+
+      const og = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
+      if (og && og.content) {
+        const t = cleanTitle(og.content);
+        if (t) return t;
+      }
+      return cleanTitle(document.title);
+    }
+
+    function findActiveVideoThumbnail(videoEl) {
+      if (videoEl && videoEl.poster) {
+        try {
+          const u = new URL(videoEl.poster, location.href).href;
+          if (isCapturableUrl(u)) return u;
+        } catch (_) { /* ignore */ }
+      }
+      const meta = document.querySelector('meta[property="og:image"], meta[name="twitter:image"], meta[property="og:image:secure_url"]');
+      if (meta && meta.content) {
+        try {
+          const u = new URL(meta.content, location.href).href;
+          if (isCapturableUrl(u)) return u;
+        } catch (_) { /* ignore */ }
+      }
+      return '';
+    }
+
+    if (api.runtime.onMessage) {
+      api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (!msg || msg.type !== 'sdm-get-page-video') return;
+        const activeVideo = findActiveVideo();
+        const url = findPermalinkInContainer(activeVideo);
+        const title = findActiveVideoTitle(activeVideo);
+        const thumbnail = findActiveVideoThumbnail(activeVideo);
+        sendResponse({ url: url || '', title: title || '', thumbnail: thumbnail || '' });
+      });
+    }
   }
 
   if (inIncognito) return;

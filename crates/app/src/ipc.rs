@@ -85,6 +85,9 @@ pub struct Reply {
     /// Only set by the native host: is the SDM app itself running?
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+    /// App theme preference: 0 = follow system, 1 = light, 2 = dark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

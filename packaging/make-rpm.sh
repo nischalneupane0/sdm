@@ -12,7 +12,7 @@ mkdir -p "$tmp/sdm-$ver"
 # prebuilt binaries in target/release are packaged as they are.
 excl=--exclude=./target
 [ -n "${SDM_SKIP_BUILD:-}" ] && excl=--exclude=./.nothing
-( cd "$root" && tar $excl --exclude=./.git --exclude='./extension/node_modules' -cf - . ) | tar -xf - -C "$tmp/sdm-$ver"
+( cd "$root" && tar $excl --exclude=./.git --exclude='./sdm_extension/node_modules' -cf - . ) | tar -xf - -C "$tmp/sdm-$ver"
 tar -czf "$top/SOURCES/sdm-$ver.tar.gz" -C "$tmp" "sdm-$ver"
 sed "s/^Version:.*/Version:        $ver/" "$root/packaging/sdm.spec" > "$top/SPECS/sdm.spec"
 rpmbuild --define "_topdir $top" -ba "$top/SPECS/sdm.spec" ${RPMBUILD_ARGS:-} ${SDM_SKIP_BUILD:+--define 'sdm_skip_build 1'}

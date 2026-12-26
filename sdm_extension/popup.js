@@ -2,7 +2,15 @@
   const V = SdmCommon;
   const $ = (id) => document.getElementById(id);
 
+  function applyTheme(mode) {
+    const root = document.documentElement;
+    if (mode === 1) root.setAttribute('data-theme', 'light');
+    else if (mode === 2) root.setAttribute('data-theme', 'dark');
+    else root.removeAttribute('data-theme');
+  }
+
   const s = await V.getSettings();
+  applyTheme(s.theme);
   $('enabled').checked = !!s.enabled;
   $('min').value = s.minSizeMB || 0;
   $('enabled').addEventListener('change', () => V.setSettings({ enabled: $('enabled').checked }));
@@ -20,6 +28,7 @@
     }
     const r = await V.ping();
     if (r.ok) {
+      if (typeof r.theme === 'number') applyTheme(r.theme);
       pill.className = 'conn-pill ok';
       pill.textContent = r.version ? 'v' + r.version.replace(/^v/i, '') : 'Online';
       if (showBox) {
@@ -76,13 +85,6 @@
           return;
         }
         empty.style.display = 'none';
-        const isGenericLabel = (s) => {
-          const t = String(s || '').trim().toLowerCase();
-          if (!t) return true;
-          const base = t.replace(/\s*\([^)]*\)\s*$/, '').replace(/\.(m3u8|mpd|mp4|webm|mkv|mov)$/i, '').trim();
-          return /^(master|index|playlist|manifest|chunklist|prog_index|video|stream|media|hls stream|dash stream)$/.test(base)
-            || (/^[a-f0-9_-]{16,}$/.test(base));
-        };
         for (const item of items) {
           const row = document.createElement('div');
           row.className = 'media-item';
@@ -96,7 +98,7 @@
 
           const label = document.createElement('div');
           label.className = 'media-label';
-          const displayName = !isGenericLabel(item.label)
+          const displayName = !V.isGenericMediaLabel(item.label)
             ? item.label
             : (pageTitle || 'Untitled');
           label.textContent = displayName;
@@ -120,13 +122,18 @@
             btn.disabled = true;
             btn.textContent = 'Sending…';
             const ref = item.initiator || pageUrl;
-            V.captureLink(item.url, ref, { openDialog: Boolean(item.isStream), pageTitle, incognito: Boolean(tab.incognito) })
+            V.captureLink(item.url, ref, { openDialog: true, pageTitle, incognito: Boolean(tab.incognito) })
               .then((ok) => {
-                btn.textContent = ok ? 'Sent!' : 'Failed';
-                if (ok) setTimeout(() => window.close(), 350);
+                if (ok) {
+                  window.close();
+                  return;
+                }
+                btn.textContent = 'Failed';
+                btn.disabled = false;
               })
               .catch(() => {
                 btn.textContent = 'Failed';
+                btn.disabled = false;
               });
           });
 
