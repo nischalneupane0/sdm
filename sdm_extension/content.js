@@ -655,13 +655,71 @@
       return bestUrl;
     }
 
-    function findActiveVideoThumbnail(videoEl) {
+    function findTikTokVideoThumbnail(videoEl, resolvedUrl) {
+      const host = (location.hostname || '').toLowerCase();
+      if (!host.includes('tiktok.com')) return '';
+      // 1) Query sniffer.js's TikTok API + SSR rehydration JSON cache by exact video ID.
+      const urlToCheck = resolvedUrl || location.href;
+      const vidMatch = String(urlToCheck).match(/\/(?:video|photo)\/(\d{17,20})/)
+        || String(urlToCheck).match(/[?&](?:item_id|video_id)=(\d{17,20})/);
+      const vid = vidMatch ? vidMatch[1] : '';
+      if (vid) {
+        try {
+          const root = document.documentElement;
+          if (root && root.dataset) {
+            root.dataset.sdmTtVid = vid;
+            delete root.dataset.sdmTtThumbUrl;
+            window.dispatchEvent(new Event('__sdm_query_tt_thumb'));
+            const found = root.dataset.sdmTtThumbUrl || '';
+            delete root.dataset.sdmTtVid;
+            delete root.dataset.sdmTtThumbUrl;
+            if (isUsableThumbUrl(found)) return found;
+          }
+        } catch (_) { /* ignore */ }
+      }
+      // 2) Walk up from active <video> within the single video card for any TikTok cover <img>
+      //    (even if hidden with opacity:0 / display:none while playing) or CSS background-image.
+      let node = videoEl;
+      for (let i = 0; i < 12 && node && node !== document.body; i++) {
+        if (i > 0 && node.querySelectorAll && node.querySelectorAll('video').length > 1) break;
+        if (node.querySelectorAll) {
+          for (const img of node.querySelectorAll('img')) {
+            if (img.closest && img.closest('[data-e2e*="avatar"], [class*="Avatar"]')) continue;
+            const raw = img.currentSrc || img.src || '';
+            if (!raw) continue;
+            let u = '';
+            try { u = new URL(raw, location.href).href; } catch (_) { continue; }
+            if (!isUsableThumbUrl(u) || /avt-|avatar/i.test(u)) continue;
+            if (/tiktokcdn|tiktokv|byteoversea/i.test(u)) return u;
+          }
+          for (const pic of node.querySelectorAll('picture source[srcset]')) {
+            const first = String(pic.getAttribute('srcset') || '').split(',')[0].trim().split(/\s+/)[0];
+            if (!first) continue;
+            try {
+              const u = new URL(first, location.href).href;
+              if (isUsableThumbUrl(u) && !/avt-|avatar/i.test(u)) return u;
+            } catch (_) { /* ignore */ }
+          }
+        }
+        try {
+          const bg = getComputedStyle(node).backgroundImage || '';
+          const bm = bg.match(/url\(["']?(https?:\/\/[^"')]+)["']?\)/i);
+          if (bm && bm[1] && isUsableThumbUrl(bm[1]) && !/avt-|avatar/i.test(bm[1])) return bm[1];
+        } catch (_) { /* ignore */ }
+        node = node.parentElement;
+      }
+      return '';
+    }
+
+    function findActiveVideoThumbnail(videoEl, resolvedUrl) {
       if (videoEl && videoEl.poster) {
         try {
           const u = new URL(videoEl.poster, location.href).href;
           if (isUsableThumbUrl(u)) return u;
         } catch (_) { /* ignore */ }
       }
+      const ttThumb = findTikTokVideoThumbnail(videoEl, resolvedUrl);
+      if (ttThumb) return ttThumb;
       const domPoster = findOverlappingPosterImage(videoEl);
       if (domPoster) return domPoster;
       const meta = document.querySelector('meta[property="og:image"], meta[name="twitter:image"], meta[property="og:image:secure_url"]');
@@ -683,7 +741,7 @@
         const audioUrl = (found && typeof found === 'object' && found.audioUrl) ? found.audioUrl : '';
         const foundThumb = (found && typeof found === 'object' && found.thumbnail) ? found.thumbnail : '';
         const title = findActiveVideoTitle(activeVideo);
-        const thumbnail = foundThumb || findActiveVideoThumbnail(activeVideo);
+        const thumbnail = foundThumb || findActiveVideoThumbnail(activeVideo, url);
         sendResponse({ url: url || '', audioUrl, title: title || '', thumbnail: thumbnail || '' });
       });
     }

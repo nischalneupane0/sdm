@@ -39,7 +39,9 @@
   }
 
   const IS_FACEBOOK = /(?:^|\.)facebook\.com$/i.test(location.hostname || '');
+  const IS_TIKTOK = /(?:^|\.)tiktok\.com$/i.test(location.hostname || '');
   const fbGraphqlPayloads = [];
+  const ttThumbsById = new Map(); // videoId -> originCover/cover URL
   const FB_URL_KEYS = [
     '"progressive_url":"',
     '"browser_native_hd_url":"',
@@ -339,6 +341,52 @@
     });
   }
 
+  function inspectTikTokApiJson(text) {
+    if (!IS_TIKTOK || !text || text.length < 100 || !text.includes('tiktokcdn')) return;
+    // Scan item objects for `"id":"<17-20 digits>"` paired with `originCover` / `cover`.
+    const idRe = /"id"\s*:\s*"(\d{17,20})"/g;
+    let m;
+    while ((m = idRe.exec(text)) !== null) {
+      const vid = m[1];
+      const slice = text.slice(m.index, m.index + 8000);
+      const cov = slice.match(/"originCover"\s*:\s*"([^"]+)"/)
+        || slice.match(/"cover"\s*:\s*"([^"]+)"/)
+        || slice.match(/"dynamicCover"\s*:\s*"([^"]+)"/);
+      if (!cov || !cov[1] || cov[1].length > 2500) continue;
+      const u = normalizeUrl(unescapeFbUrl(cov[1]));
+      if (!u || u.includes('avt-')) continue;
+      if (ttThumbsById.size > 300) {
+        const oldest = ttThumbsById.keys().next().value;
+        if (oldest) ttThumbsById.delete(oldest);
+      }
+      ttThumbsById.set(vid, u);
+    }
+  }
+
+  if (IS_TIKTOK) {
+    window.addEventListener('__sdm_query_tt_thumb', () => {
+      try {
+        const root = document.documentElement;
+        if (!root || !root.dataset) return;
+        const vid = String(root.dataset.sdmTtVid || '').trim();
+        delete root.dataset.sdmTtThumbUrl;
+        if (!vid) return;
+        let thumb = ttThumbsById.get(vid) || '';
+        if (!thumb) {
+          for (const id of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE']) {
+            const sc = document.getElementById(id);
+            if (sc && sc.textContent && sc.textContent.includes(vid)) {
+              inspectTikTokApiJson(sc.textContent);
+              thumb = ttThumbsById.get(vid) || '';
+              if (thumb) break;
+            }
+          }
+        }
+        if (thumb) root.dataset.sdmTtThumbUrl = thumb;
+      } catch (_) { /* ignore */ }
+    });
+  }
+
   function inspectText(url, text) {
     if (!url || !text || typeof text !== 'string') return;
     const head = text.slice(0, 1024).trimStart();
@@ -410,12 +458,14 @@
             if (SKIP_URL_RE.test(finalUrl)) return;
             const ct = (resp.headers && resp.headers.get('content-type')) || '';
             const isFbGraphql = IS_FACEBOOK && finalUrl.includes('/api/graphql');
-            if (!isFbGraphql && ct && SKIP_CT_RE.test(ct)) return;
+            const isTtApi = IS_TIKTOK && /\/api\/(?:recommend|post|item|related|search|creator)\//i.test(finalUrl);
+            if (!isFbGraphql && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
             const cl = parseInt((resp.headers && resp.headers.get('content-length')) || '0', 10);
-            if (!isFbGraphql && cl > 512 * 1024) return;
-            if (isFbGraphql && cl > 4 * 1024 * 1024) return;
+            if (!isFbGraphql && !isTtApi && cl > 512 * 1024) return;
+            if ((isFbGraphql || isTtApi) && cl > 4 * 1024 * 1024) return;
             resp.clone().text().then((txt) => {
               if (isFbGraphql) inspectFacebookGraphql(txt);
+              else if (isTtApi) inspectTikTokApiJson(txt);
               else inspectText(finalUrl, txt);
             }).catch(() => {});
           } catch (_) { /* ignore */ }
@@ -438,11 +488,14 @@
         const finalUrl = normalizeUrl(this.responseURL) || reqUrl;
         if (SKIP_URL_RE.test(finalUrl)) return;
         const isFbGraphql = IS_FACEBOOK && finalUrl.includes('/api/graphql');
-        if (!isFbGraphql && ct && SKIP_CT_RE.test(ct)) return;
+        const isTtApi = IS_TIKTOK && /\/api\/(?:recommend|post|item|related|search|creator)\//i.test(finalUrl);
+        if (!isFbGraphql && !isTtApi && ct && SKIP_CT_RE.test(ct)) return;
         if (rt === '' || rt === 'text') {
           const txt = this.responseText;
           if (isFbGraphql) {
             if (txt && txt.length <= 4 * 1024 * 1024) inspectFacebookGraphql(txt);
+          } else if (isTtApi) {
+            if (txt && txt.length <= 4 * 1024 * 1024) inspectTikTokApiJson(txt);
           } else if (txt && txt.length <= 512 * 1024) {
             inspectText(finalUrl, txt);
           }

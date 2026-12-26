@@ -1241,3 +1241,47 @@ test('sniffer.js picks the exact active Facebook Story URL and thumbnail without
   assert.equal(dataset.sdmFbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/sushila_video.mp4');
   assert.equal(dataset.sdmFbThumbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/v/sushila_thumb.jpg');
 });
+
+test('sniffer.js extracts exact TikTok video originCover thumbnail by video ID', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
+
+  const listeners = {};
+  const dataset = {};
+  const rehydrationJson = JSON.stringify({
+    itemList: [
+      {
+        id: '7717295829635173645',
+        video: {
+          cover: 'https://p16-common-sign.tiktokcdn.com/tos-useast5/cover_png.image',
+          originCover: 'https://p16-common-sign.tiktokcdn.com/tos-useast5/origin_jpeg.image',
+        },
+      },
+    ],
+  });
+
+  const sandbox = {
+    URL,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextDecoder,
+    Uint8Array,
+    location: { href: 'https://www.tiktok.com/@tiktok/video/7717295829635173645', hostname: 'www.tiktok.com', pathname: '/@tiktok/video/7717295829635173645' },
+    document: {
+      contentType: 'text/html',
+      documentElement: { dataset },
+      getElementById: (id) => (id === '__UNIVERSAL_DATA_FOR_REHYDRATION__' ? { textContent: rehydrationJson } : null),
+      querySelectorAll: () => [],
+    },
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    postMessage: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  dataset.sdmTtVid = '7717295829635173645';
+  listeners['__sdm_query_tt_thumb']();
+
+  assert.equal(dataset.sdmTtThumbUrl, 'https://p16-common-sign.tiktokcdn.com/tos-useast5/origin_jpeg.image');
+});
