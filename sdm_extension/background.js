@@ -628,18 +628,18 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     return (b.size || 0) - (a.size || 0) || b.at - a.at;
   }
 
+  function compareRecentMedia(a, b) {
+    if (Boolean(a.isAudio) !== Boolean(b.isAudio)) return a.isAudio ? 1 : -1;
+    const dt = (b.at || 0) - (a.at || 0);
+    if (Math.abs(dt) >= 500) return dt;
+    return compareMedia(a, b);
+  }
+
   function getBestMedia(tabId, preferRecent) {
     const map = tabMedia.get(tabId);
     if (!map || map.size === 0) return null;
     const arr = Array.from(map.values());
-    if (preferRecent) {
-      arr.sort((a, b) => {
-        if (Boolean(a.isAudio) !== Boolean(b.isAudio)) return a.isAudio ? 1 : -1;
-        return (b.at || 0) - (a.at || 0);
-      });
-      return arr[0] || null;
-    }
-    arr.sort(compareMedia);
+    arr.sort(preferRecent ? compareRecentMedia : compareMedia);
     return arr[0] || null;
   }
 
@@ -659,9 +659,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
             resolve(null);
             return;
           }
-          const sorted = items.slice().sort(preferRecent
-            ? (a, b) => (Boolean(a.isAudio) !== Boolean(b.isAudio) ? (a.isAudio ? 1 : -1) : (b.at || 0) - (a.at || 0))
-            : compareMedia);
+          const sorted = items.slice().sort(preferRecent ? compareRecentMedia : compareMedia);
           resolve(sorted[0] || null);
         });
       } catch (_) {
