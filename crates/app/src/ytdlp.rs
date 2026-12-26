@@ -2930,8 +2930,8 @@ async fn fetch_innertube_inspection(
 }
 
 /// Pure-Rust YouTube InnerTube fast-path extractor (~200-400ms, zero Python/yt-dlp subprocess).
-/// Prefers `ANDROID_VR` first (most reliable without PO Token), then races remaining
-/// fallback clients concurrently with IPv4 fallback before falling back to `yt-dlp`.
+/// Races `ANDROID_VR` and `IOS` concurrently (falling back to `ANDROID` if needed) so the
+/// fastest healthy endpoint populates the quality list immediately.
 async fn youtube_fast_inspect(
     client: &Client,
     url: &str,
@@ -2942,21 +2942,9 @@ async fn youtube_fast_inspect(
         return None;
     }
 
-    let (primary, fallbacks) = INNERTUBE_CLIENTS.split_first()?;
-    let primary_res = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return None,
-        res = fetch_innertube_inspection(client.clone(), url.to_string(), video_id.clone(), primary) => res,
-    };
-    if let Some(info) = primary_res {
-        return Some(info);
-    }
-    if fallbacks.is_empty() || cancel.is_cancelled() {
-        return None;
-    }
-
+    let (fast_pair, rest) = INNERTUBE_CLIENTS.split_at(INNERTUBE_CLIENTS.len().min(2));
     let mut set = JoinSet::new();
-    for c in fallbacks {
+    for c in fast_pair {
         set.spawn(fetch_innertube_inspection(
             client.clone(),
             url.to_string(),
@@ -2970,6 +2958,33 @@ async fn youtube_fast_inspect(
             biased;
             _ = cancel.cancelled() => return None,
             res = set.join_next() => res,
+        };
+        match next {
+            Some(Ok(Some(info))) => return Some(info),
+            Some(_) => continue,
+            None => break,
+        }
+    }
+
+    if rest.is_empty() || cancel.is_cancelled() {
+        return None;
+    }
+
+    let mut fallback = JoinSet::new();
+    for c in rest {
+        fallback.spawn(fetch_innertube_inspection(
+            client.clone(),
+            url.to_string(),
+            video_id.clone(),
+            c,
+        ));
+    }
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = fallback.join_next() => res,
         };
         match next {
             Some(Ok(Some(info))) => return Some(info),

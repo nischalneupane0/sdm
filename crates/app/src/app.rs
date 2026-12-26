@@ -1034,7 +1034,7 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     let weak = handle.as_weak();
     let ticks = Rc::new(Cell::new(0u32));
     RAISE_POLL.with(|cell| {
-        cell.borrow().start(TimerMode::Repeated, Duration::from_millis(10), move || {
+        cell.borrow().start(TimerMode::Repeated, Duration::from_millis(5), move || {
             if RAISE_SEQ.with(|s| s.get()) != seq {
                 RAISE_POLL.with(|c| c.borrow().stop());
                 return;
@@ -1046,8 +1046,8 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
                 return;
             };
             // On Windows, Slint maps the HWND hidden until first paint; promote the
-            // instant it becomes visible (or force-show after 60 ms / 6 ticks).
-            if promote(&h, n >= 6) || n >= 25 {
+            // instant it becomes visible (or force-show after 15 ms / 3 ticks).
+            if promote(&h, n >= 3) || n >= 25 {
                 RAISE_POLL.with(|c| c.borrow().stop());
                 schedule_drop_topmost(weak.clone(), seq);
             }
