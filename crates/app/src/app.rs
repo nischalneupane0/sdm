@@ -821,6 +821,8 @@ struct Ctl {
 thread_local! {
     static CTL: RefCell<Weak<RefCell<Ctl>>> = const { RefCell::new(Weak::new()) };
     static RAISE_SEQ: Cell<u64> = const { Cell::new(0) };
+    static RAISE_POLL: RefCell<Timer> = RefCell::new(Timer::default());
+    static RAISE_DROP: RefCell<Timer> = RefCell::new(Timer::default());
 }
 
 /// Run `f` on the controller (UI thread only). If the controller is busy (a
@@ -947,24 +949,26 @@ fn win32_bring_to_front(w: &winit::window::Window, topmost: bool) {
     }
 }
 
+#[cfg(windows)]
+fn win32_is_visible(w: &winit::window::Window) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    let Some(hwnd) = win32_hwnd(w) else { return false };
+    // SAFETY: `hwnd` is a live Win32 window handle borrowed from winit on the UI thread.
+    unsafe { IsWindowVisible(hwnd) != 0 }
+}
+
 /// Show, unminimize, center, and immediately raise `handle` above any active browser
-/// window (using a brief `AlwaysOnTop` pulse + Win32 foreground handoff so the very
-/// first extension click brings the popup in front of Chrome instead of behind it).
+/// window. Slint's winit backend creates/maps a newly shown window asynchronously
+/// after `show()` returns, so we poll at 10 ms until the native window is mapped
+/// and visible, then pulse `AlwaysOnTop` + Win32 foreground activation so the very
+/// first extension click always brings the popup in front of Chrome.
 fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
     let win = handle.window();
     win.set_minimized(false);
-    // Set AlwaysOnTop before show() for already-mapped windows, and again right
-    // after show() because Slint creates the native winit window during show().
-    win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
     let _ = handle.show();
-    center_window_on_monitor(win, None);
-    win.with_winit_window(|w| {
-        w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-        #[cfg(windows)]
-        win32_bring_to_front(w, true);
-        #[cfg(not(windows))]
-        w.focus_window();
-    });
     win.request_redraw();
 
     let seq = RAISE_SEQ.with(|s| {
@@ -972,29 +976,82 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
         s.set(next);
         next
     });
-    let weak = handle.as_weak();
-    Timer::single_shot(Duration::from_millis(120), move || {
-        let current = RAISE_SEQ.with(|s| s.get());
-        if let Some(h) = weak.upgrade() {
-            if !h.window().is_visible() {
+
+    let promote = |h: &T, force_now: bool| -> bool {
+        let w_ref = h.window();
+        let mut ready = false;
+        w_ref.with_winit_window(|w| {
+            #[cfg(windows)]
+            let mapped = force_now || win32_is_visible(w);
+            #[cfg(not(windows))]
+            let mapped = force_now || w_ref.is_visible();
+            if !mapped {
                 return;
             }
-            center_window_on_monitor(h.window(), None);
-            h.window().with_winit_window(|w| {
-                if current == seq {
-                    w.set_window_level(winit::window::WindowLevel::Normal);
-                    #[cfg(windows)]
-                    win32_bring_to_front(w, false);
-                    #[cfg(not(windows))]
-                    w.focus_window();
-                } else {
-                    #[cfg(windows)]
-                    win32_bring_to_front(w, true);
-                    #[cfg(not(windows))]
-                    w.focus_window();
+            ready = true;
+            w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+            #[cfg(windows)]
+            win32_bring_to_front(w, true);
+            #[cfg(not(windows))]
+            w.focus_window();
+        });
+        if ready {
+            center_window_on_monitor(w_ref, None);
+            w_ref.request_redraw();
+        }
+        ready
+    };
+
+    let schedule_drop_topmost = |weak: slint::Weak<T>, seq: u64| {
+        RAISE_DROP.with(|cell| {
+            cell.borrow().start(TimerMode::SingleShot, Duration::from_millis(160), move || {
+                if RAISE_SEQ.with(|s| s.get()) != seq {
+                    return;
+                }
+                if let Some(h) = weak.upgrade() {
+                    if !h.window().is_visible() {
+                        return;
+                    }
+                    center_window_on_monitor(h.window(), None);
+                    h.window().with_winit_window(|w| {
+                        w.set_window_level(winit::window::WindowLevel::Normal);
+                        #[cfg(windows)]
+                        win32_bring_to_front(w, false);
+                        #[cfg(not(windows))]
+                        w.focus_window();
+                    });
                 }
             });
-        }
+        });
+    };
+
+    if promote(handle, false) {
+        RAISE_POLL.with(|cell| cell.borrow().stop());
+        schedule_drop_topmost(handle.as_weak(), seq);
+        return;
+    }
+
+    let weak = handle.as_weak();
+    let ticks = Rc::new(Cell::new(0u32));
+    RAISE_POLL.with(|cell| {
+        cell.borrow().start(TimerMode::Repeated, Duration::from_millis(10), move || {
+            if RAISE_SEQ.with(|s| s.get()) != seq {
+                RAISE_POLL.with(|c| c.borrow().stop());
+                return;
+            }
+            let n = ticks.get() + 1;
+            ticks.set(n);
+            let Some(h) = weak.upgrade() else {
+                RAISE_POLL.with(|c| c.borrow().stop());
+                return;
+            };
+            // On Windows, Slint maps the HWND hidden until first paint; promote the
+            // instant it becomes visible (or force-show after 60 ms / 6 ticks).
+            if promote(&h, n >= 6) || n >= 25 {
+                RAISE_POLL.with(|c| c.borrow().stop());
+                schedule_drop_topmost(weak.clone(), seq);
+            }
+        });
     });
 }
 
@@ -2357,9 +2414,11 @@ impl Ctl {
                 let _ = vw.hide();
             }
             if self.background && !self.busy() {
-                // Keep the background instance warm briefly so follow-up extension clicks
-                // open the dialog in ~15ms and reuse cached video inspections.
-                self.bg_idle_quit.start(TimerMode::SingleShot, Duration::from_secs(60), || {
+                // Keep the background instance warm while browsing so follow-up
+                // extension clicks open the dialog in ~15ms and reuse cached inspections.
+                let keep_warm = self.ui.upgrade().is_some_and(|u| u.get_background_mode());
+                let idle = if keep_warm { Duration::from_secs(600) } else { Duration::from_secs(60) };
+                self.bg_idle_quit.start(TimerMode::SingleShot, idle, || {
                     with_ctl(|c| {
                         if c.background && !c.busy() && !c.video_win_open {
                             c.quit();

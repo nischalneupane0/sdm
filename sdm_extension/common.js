@@ -5,7 +5,7 @@
   const HOST = 'com.sdm.host';
   const DEFAULTS = { enabled: true, minSizeMB: 0, theme: 0 };
   const ERASE_BACKOFF_MS = [150, 300, 600];
-  let idleDisconnectMs = 60000;
+  let idleDisconnectMs = 120000;
   const EXTRACTORS_TTL_MS = 6 * 60 * 60 * 1000;
   const api = () => chrome;
   let settingsCache = null;
