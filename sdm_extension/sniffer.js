@@ -183,6 +183,25 @@
     return { url: bestVideo.url, audioUrl: bestAudio ? bestAudio.url : '' };
   }
 
+  const FB_THUMB_PATTERNS = [
+    /"preferred_thumbnail"\s*:\s*\{[^{}]{0,260}"uri"\s*:\s*"([^"]+)"/i,
+    /"thumbnailImage"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
+    /"first_frame_thumbnail"\s*:\s*"([^"]+)"/i,
+    /"preview_image"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
+    /"full_width_image"\s*:\s*\{[^{}]{0,160}"uri"\s*:\s*"([^"]+)"/i,
+  ];
+
+  function extractFbThumbFromSlice(text, startPos, maxLen) {
+    const slice = text.slice(startPos, startPos + maxLen);
+    for (const re of FB_THUMB_PATTERNS) {
+      const m = slice.match(re);
+      if (!m || !m[1] || m[1].length > 2500) continue;
+      const u = normalizeUrl(unescapeFbUrl(m[1]));
+      if (u && u.includes('fbcdn.net') && !u.includes('/rsrc.php/')) return u;
+    }
+    return '';
+  }
+
   function inspectFacebookGraphql(text) {
     if (!IS_FACEBOOK || !text || !text.includes('fbcdn.net')) return;
     const hasVideoField = FB_URL_KEYS.some((k) => text.includes(k)) || text.includes('"dash_manifest":"');
@@ -223,6 +242,11 @@
               if (hit === -1) break;
               searchFrom = hit + hint.length;
               const start = Math.max(0, hit - 4000);
+              const thumbUrl = extractFbThumbFromSlice(txt, start, 36000);
+              const applyThumb = () => {
+                if (thumbUrl) root.dataset.sdmFbThumbUrl = thumbUrl;
+                else delete root.dataset.sdmFbThumbUrl;
+              };
               // Prefer HD progressive MP4 (already muxed with audio); fall back to paired DASH video+audio.
               const found = extractFbUrlsFromSlice(txt, start, 28000);
               if (found.length > 0) {
@@ -230,16 +254,19 @@
                 if (found[0].isHd) {
                   root.dataset.sdmFbUrl = found[0].url;
                   delete root.dataset.sdmFbAudioUrl;
+                  applyThumb();
                   return;
                 }
                 const dash = extractDashPairFromSlice(txt, start, 48000);
                 if (dash && dash.url && dash.audioUrl) {
                   root.dataset.sdmFbUrl = dash.url;
                   root.dataset.sdmFbAudioUrl = dash.audioUrl;
+                  applyThumb();
                   return;
                 }
                 root.dataset.sdmFbUrl = found[0].url;
                 delete root.dataset.sdmFbAudioUrl;
+                applyThumb();
                 return;
               }
               const dash = extractDashPairFromSlice(txt, start, 48000);
@@ -247,6 +274,7 @@
                 root.dataset.sdmFbUrl = dash.url;
                 if (dash.audioUrl) root.dataset.sdmFbAudioUrl = dash.audioUrl;
                 else delete root.dataset.sdmFbAudioUrl;
+                applyThumb();
                 return;
               }
             }

@@ -312,7 +312,7 @@
 
     function extractFacebookStoryMedia(videoEl) {
       for (const src of [videoEl && videoEl.currentSrc, videoEl && videoEl.src]) {
-        if (src && isCapturableUrl(src)) return { url: src, audioUrl: '' };
+        if (src && isCapturableUrl(src)) return { url: src, audioUrl: '', thumbnail: '' };
       }
       const hints = decodeFacebookStoryHints();
       // Synchronously query sniffer.js's retained GraphQL story payloads via shared DOM dataset
@@ -323,19 +323,26 @@
           root.dataset.sdmFbHints = JSON.stringify(hints);
           delete root.dataset.sdmFbUrl;
           delete root.dataset.sdmFbAudioUrl;
+          delete root.dataset.sdmFbThumbUrl;
           window.dispatchEvent(new Event('__sdm_query_fb_story'));
           const foundUrl = root.dataset.sdmFbUrl || '';
           const foundAudio = root.dataset.sdmFbAudioUrl || '';
+          const foundThumb = root.dataset.sdmFbThumbUrl || '';
           delete root.dataset.sdmFbHints;
           delete root.dataset.sdmFbUrl;
           delete root.dataset.sdmFbAudioUrl;
+          delete root.dataset.sdmFbThumbUrl;
           if (foundUrl && isCapturableUrl(foundUrl)) {
-            return { url: foundUrl, audioUrl: isCapturableUrl(foundAudio) ? foundAudio : '' };
+            return {
+              url: foundUrl,
+              audioUrl: isCapturableUrl(foundAudio) ? foundAudio : '',
+              thumbnail: isCapturableUrl(foundThumb) ? foundThumb : '',
+            };
           }
         }
       } catch (_) { /* ignore */ }
 
-      if (hints.length === 0) return { url: '', audioUrl: '' };
+      if (hints.length === 0) return { url: '', audioUrl: '', thumbnail: '' };
       const keys = ['"progressive_url":"', '"browser_native_hd_url":"', '"playable_url_quality_hd":"', '"browser_native_sd_url":"', '"playable_url":"'];
       const scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
       for (const hint of hints) {
@@ -350,11 +357,11 @@
             const end = txt.indexOf('"', start);
             if (end === -1 || end - start > 2500) continue;
             const raw = txt.slice(start, end).replace(/\\\//g, '/').replace(/\\u0025/gi, '%').replace(/\\u0026/gi, '&');
-            if (isCapturableUrl(raw)) return { url: raw, audioUrl: '' };
+            if (isCapturableUrl(raw)) return { url: raw, audioUrl: '', thumbnail: '' };
           }
         }
       }
-      return { url: '', audioUrl: '' };
+      return { url: '', audioUrl: '', thumbnail: '' };
     }
 
     function findPermalinkInContainer(videoEl) {
@@ -584,18 +591,54 @@
       return cleanTitle(document.title);
     }
 
+    function isUsableThumbUrl(u) {
+      if (!isCapturableUrl(u)) return false;
+      const low = u.toLowerCase();
+      if (low.includes('/rsrc.php/') || low.includes('fb_icon') || low.includes('emoji.php')) return false;
+      return true;
+    }
+
+    function findOverlappingPosterImage(videoEl) {
+      if (!videoEl || typeof videoEl.getBoundingClientRect !== 'function') return '';
+      const vr = videoEl.getBoundingClientRect();
+      if (vr.width < 80 || vr.height < 80) return '';
+      let bestUrl = '';
+      let bestArea = 0;
+      const imgs = document.querySelectorAll('img');
+      for (const img of imgs) {
+        const raw = img.currentSrc || img.src || '';
+        if (!raw) continue;
+        let url = '';
+        try { url = new URL(raw, location.href).href; } catch (_) { continue; }
+        if (!isUsableThumbUrl(url)) continue;
+        const r = img.getBoundingClientRect();
+        if (r.width < 120 || r.height < 120) continue;
+        if (img.naturalWidth > 0 && img.naturalWidth < 120) continue;
+        const ix = Math.max(0, Math.min(r.right, vr.right) - Math.max(r.left, vr.left));
+        const iy = Math.max(0, Math.min(r.bottom, vr.bottom) - Math.max(r.top, vr.top));
+        const area = ix * iy;
+        if (area > bestArea) {
+          bestArea = area;
+          bestUrl = url;
+        }
+      }
+      return bestUrl;
+    }
+
     function findActiveVideoThumbnail(videoEl) {
       if (videoEl && videoEl.poster) {
         try {
           const u = new URL(videoEl.poster, location.href).href;
-          if (isCapturableUrl(u)) return u;
+          if (isUsableThumbUrl(u)) return u;
         } catch (_) { /* ignore */ }
       }
+      const domPoster = findOverlappingPosterImage(videoEl);
+      if (domPoster) return domPoster;
       const meta = document.querySelector('meta[property="og:image"], meta[name="twitter:image"], meta[property="og:image:secure_url"]');
       if (meta && meta.content) {
         try {
           const u = new URL(meta.content, location.href).href;
-          if (isCapturableUrl(u)) return u;
+          if (isUsableThumbUrl(u)) return u;
         } catch (_) { /* ignore */ }
       }
       return '';
@@ -608,8 +651,9 @@
         const found = findPermalinkInContainer(activeVideo);
         const url = typeof found === 'string' ? found : (found && found.url) || '';
         const audioUrl = (found && typeof found === 'object' && found.audioUrl) ? found.audioUrl : '';
+        const foundThumb = (found && typeof found === 'object' && found.thumbnail) ? found.thumbnail : '';
         const title = findActiveVideoTitle(activeVideo);
-        const thumbnail = findActiveVideoThumbnail(activeVideo);
+        const thumbnail = foundThumb || findActiveVideoThumbnail(activeVideo);
         sendResponse({ url: url || '', audioUrl, title: title || '', thumbnail: thumbnail || '' });
       });
     }
