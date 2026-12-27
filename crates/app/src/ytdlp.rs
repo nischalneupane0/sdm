@@ -2728,315 +2728,895 @@ pub async fn inspect_playlist_with_phase(
     inspect_with_phase_mode(client, url, cookies, headers, true, phase, cancel).await
 }
 
-struct InnerTubeClient {
+const YT_BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const YT_HOME_URL: &str = "https://www.youtube.com/";
+const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+struct InnertubeClient {
     name: &'static str,
-    version: &'static str,
+    client_name: &'static str,
+    client_version: &'static str,
+    client_id: &'static str,
     user_agent: &'static str,
-    device_make: &'static str,
-    device_model: &'static str,
-    os_name: &'static str,
-    os_version: &'static str,
-    android_sdk_version: Option<u32>,
-    client_id_header: &'static str,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    os_name: Option<&'static str>,
+    os_version: Option<&'static str>,
+    android_sdk: Option<u32>,
 }
 
-const INNERTUBE_PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-
-const INNERTUBE_CLIENTS: &[InnerTubeClient] = &[
-    InnerTubeClient {
-        name: "ANDROID_VR",
-        version: "1.60.19",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        device_make: "Oculus",
-        device_model: "Quest 3",
-        os_name: "Android",
-        os_version: "12L",
-        android_sdk_version: Some(32),
-        client_id_header: "28",
+const INNERTUBE_CLIENTS: &[InnertubeClient] = &[
+    InnertubeClient {
+        name: "visionos",
+        client_name: "VISIONOS",
+        client_version: "1.02",
+        client_id: "101",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+        device_make: None,
+        device_model: None,
+        os_name: None,
+        os_version: None,
+        android_sdk: None,
     },
-    InnerTubeClient {
-        name: "IOS",
-        version: "20.10.4",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        device_make: "Apple",
-        device_model: "iPhone16,2",
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        android_sdk_version: None,
-        client_id_header: "5",
-    },
-    InnerTubeClient {
-        name: "ANDROID",
-        version: "20.10.38",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        device_make: "Google",
-        device_model: "Pixel 8",
-        os_name: "Android",
-        os_version: "14",
-        android_sdk_version: Some(34),
-        client_id_header: "3",
+    InnertubeClient {
+        name: "ios_producer",
+        client_name: "IOS_PRODUCER",
+        client_version: "0.147.945",
+        client_id: "5",
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        android_sdk: None,
     },
 ];
 
-const INNERTUBE_TIMEOUT: Duration = Duration::from_millis(2500);
-
-async fn send_innertube_post_once(
-    cl: &Client,
-    c: &InnerTubeClient,
-    body: Vec<u8>,
-) -> Option<engine::HttpResponse> {
-    tokio::time::timeout(
-        INNERTUBE_TIMEOUT,
-        cl.post(INNERTUBE_PLAYER_ENDPOINT)
-            .header("content-type", "application/json")
-            .header("user-agent", c.user_agent)
-            .header("x-youtube-client-name", c.client_id_header)
-            .header("x-youtube-client-version", c.version)
-            .body(body)
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct InnertubeSession {
+    visitor: String,
+    cookie: String,
+    #[serde(default)]
+    saved_at: u64,
 }
 
-async fn send_innertube_post(
-    client: &Client,
-    c: &InnerTubeClient,
-    body_bytes: Vec<u8>,
-) -> Option<engine::HttpResponse> {
-    if let Some(resp) = send_innertube_post_once(client, c, body_bytes.clone()).await {
-        return Some(resp);
+fn is_valid_yt_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn innertube_session_cache() -> &'static tokio::sync::Mutex<Option<InnertubeSession>> {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<InnertubeSession>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn innertube_session_path() -> PathBuf {
+    crate::tools::managed_tools_dir().join("yt_session.json")
+}
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_innertube_session_disk() -> Option<InnertubeSession> {
+    let bytes = std::fs::read(innertube_session_path()).ok()?;
+    let s: InnertubeSession = serde_json::from_slice(&bytes).ok()?;
+    let now = unix_secs_now();
+    // Refresh persisted sessions older than 24h to avoid stale visitor data.
+    if s.saved_at > 0 && now.saturating_sub(s.saved_at) > 24 * 3600 {
+        return None;
     }
-    let v4_client = (!is_ipv6_literal_url(INNERTUBE_PLAYER_ENDPOINT)).then(ipv4_client).flatten()?;
-    send_innertube_post_once(v4_client, c, body_bytes).await
+    (!s.visitor.is_empty() && !s.cookie.is_empty()).then_some(s)
 }
 
-fn innertube_request_body(video_id: &str, c: &InnerTubeClient) -> Option<Vec<u8>> {
-    let mut client_obj = serde_json::json!({
-        "clientName": c.name,
-        "clientVersion": c.version,
-        "deviceMake": c.device_make,
-        "deviceModel": c.device_model,
-        "osName": c.os_name,
-        "osVersion": c.os_version,
-        "hl": "en",
-        "gl": "US",
-    });
-    if let Some(sdk) = c.android_sdk_version {
-        client_obj["androidSdkVersion"] = serde_json::json!(sdk);
+fn save_innertube_session_disk(session: &InnertubeSession) {
+    let path = innertube_session_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(session) {
+        let _ = crate::store::write_atomic(&path, &bytes, false);
+    }
+}
+
+fn extract_json_string_field(html: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut rest = html;
+    while let Some(pos) = rest.find(&pat) {
+        rest = &rest[pos + pat.len()..];
+        let after = rest.trim_start();
+        let Some(after_colon) = after.strip_prefix(':') else { continue };
+        let after_ws = after_colon.trim_start();
+        let Some(after_quote) = after_ws.strip_prefix('"') else { continue };
+        if let Some(end) = after_quote.find('"') {
+            let val = &after_quote[..end];
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_innertube_session_from(
+    client: &Client,
+    home_url: &str,
+    cancel: &CancellationToken,
+) -> Option<InnertubeSession> {
+    let req = client
+        .get(home_url)
+        .header("User-Agent", YT_BROWSER_UA)
+        .header("Accept-Language", "en-US,en;q=0.9");
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        r = tokio::time::timeout(Duration::from_secs(8), req.send()) => r.ok()?.ok()?,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut cookies = Vec::new();
+    for val in resp.headers().get_all("set-cookie") {
+        if let Ok(s) = val.to_str()
+            && let Some(pair) = s.split(';').next().map(str::trim)
+            && pair.contains('=')
+        {
+            cookies.push(pair.to_string());
+        }
+    }
+    let html = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        t = tokio::time::timeout(Duration::from_secs(8), resp.text()) => t.ok()?.ok()?,
+    };
+    let visitor = extract_json_string_field(&html, "VISITOR_DATA")
+        .or_else(|| extract_json_string_field(&html, "visitorData"))
+        .unwrap_or_default();
+    Some(InnertubeSession { visitor, cookie: cookies.join("; "), saved_at: unix_secs_now() })
+}
+
+async fn get_or_fetch_innertube_session(
+    client: &Client,
+    force_refresh: bool,
+    cancel: &CancellationToken,
+) -> Option<InnertubeSession> {
+    if !force_refresh {
+        let guard = innertube_session_cache().lock().await;
+        if let Some(s) = guard.as_ref() {
+            return Some(s.clone());
+        }
+        drop(guard);
+        if let Some(disk) = load_innertube_session_disk() {
+            let mut guard = innertube_session_cache().lock().await;
+            *guard = Some(disk.clone());
+            return Some(disk);
+        }
+    }
+    let fresh = fetch_innertube_session_from(client, YT_HOME_URL, cancel).await?;
+    {
+        let mut guard = innertube_session_cache().lock().await;
+        *guard = Some(fresh.clone());
+    }
+    if !fresh.visitor.is_empty() && !fresh.cookie.is_empty() {
+        save_innertube_session_disk(&fresh);
+    }
+    Some(fresh)
+}
+
+enum InnertubeOutcome {
+    Ok(&'static str, serde_json::Value),
+    /// Video requires login / age verification / membership — skip further anonymous retries and fall back to yt-dlp.
+    AuthBlocked,
+    Miss,
+}
+
+fn is_innertube_auth_block(status: &str, reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    if status == "LOGIN_REQUIRED" && (low.contains("age") || low.contains("private") || low.contains("member")) {
+        return true;
+    }
+    status == "UNPLAYABLE" && (low.contains("member") || low.contains("private") || low.contains("payment") || low.contains("purchase"))
+}
+
+fn innertube_request_body(vid: &str, c: &InnertubeClient, visitor: &str) -> Option<Vec<u8>> {
+    let mut client_ctx = serde_json::Map::new();
+    client_ctx.insert("clientName".into(), serde_json::Value::String(c.client_name.into()));
+    client_ctx.insert("clientVersion".into(), serde_json::Value::String(c.client_version.into()));
+    if let Some(v) = c.device_make {
+        client_ctx.insert("deviceMake".into(), serde_json::Value::String(v.into()));
+    }
+    if let Some(v) = c.device_model {
+        client_ctx.insert("deviceModel".into(), serde_json::Value::String(v.into()));
+    }
+    if let Some(v) = c.os_name {
+        client_ctx.insert("osName".into(), serde_json::Value::String(v.into()));
+    }
+    if let Some(v) = c.os_version {
+        client_ctx.insert("osVersion".into(), serde_json::Value::String(v.into()));
+    }
+    if let Some(v) = c.android_sdk {
+        client_ctx.insert("androidSdkVersion".into(), serde_json::Value::from(v));
+    }
+    client_ctx.insert("hl".into(), serde_json::Value::String("en".into()));
+    client_ctx.insert("gl".into(), serde_json::Value::String("US".into()));
+    if !visitor.is_empty() {
+        client_ctx.insert("visitorData".into(), serde_json::Value::String(visitor.to_string()));
     }
     let body = serde_json::json!({
-        "videoId": video_id,
+        "context": {
+            "client": serde_json::Value::Object(client_ctx),
+            "user": { "lockedSafetyMode": false }
+        },
+        "videoId": vid,
         "contentCheckOk": true,
-        "racyCheckOk": true,
-        "context": { "client": client_obj },
+        "racyCheckOk": true
     });
     serde_json::to_vec(&body).ok()
 }
 
-fn extract_codec_attr(raw_mime: &str) -> String {
-    let Some(idx) = find_ascii_ci(raw_mime, "codecs=") else {
-        return String::new();
-    };
-    let rest = raw_mime[idx + 7..].trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().unwrap_or("").trim().to_ascii_lowercase()
-    } else {
-        rest.split([';', ' ', ',']).next().unwrap_or("").trim().to_ascii_lowercase()
-    }
-}
-
-fn innertube_format_to_ytdlp(obj: &serde_json::Value, user_agent: &str) -> Option<serde_json::Value> {
-    let url = obj.get("url").and_then(|v| v.as_str())?;
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return None;
-    }
-    let raw_mime = obj.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-    let mime_base = raw_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let codecs = extract_codec_attr(raw_mime);
-    let mut codec_parts = codecs.split(',').map(str::trim).filter(|s| !s.is_empty());
-
-    let is_video_mime = mime_base.starts_with("video/");
-    let is_audio_mime = mime_base.starts_with("audio/");
-    if !is_video_mime && !is_audio_mime {
-        return None;
-    }
-
-    let (vcodec, acodec) = if is_video_mime {
-        let vc = codec_parts.next().unwrap_or("none").to_string();
-        let ac = codec_parts.next().unwrap_or("none").to_string();
-        (vc, ac)
-    } else {
-        let ac = codec_parts.next().unwrap_or("none").to_string();
-        ("none".to_string(), ac)
-    };
-
-    let ext = if mime_base.contains("webm") {
-        "webm"
-    } else if is_audio_mime {
-        "m4a"
-    } else if mime_base.contains("3gpp") {
-        "3gp"
-    } else {
-        "mp4"
-    };
-
-    let itag = obj.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
-    let width = obj.get("width").and_then(|v| v.as_u64());
-    let height = obj.get("height").and_then(|v| v.as_u64());
-    let fps = obj.get("fps").and_then(|v| v.as_f64());
-    let bitrate_bps = obj
-        .get("averageBitrate")
-        .or_else(|| obj.get("bitrate"))
-        .and_then(|v| v.as_f64());
-    let kbps = bitrate_bps.map(|b| b / 1000.0);
-    let content_length = obj
-        .get("contentLength")
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
-
-    let mut fmt = serde_json::Map::new();
-    fmt.insert("format_id".into(), serde_json::Value::String(itag.to_string()));
-    fmt.insert("url".into(), serde_json::Value::String(url.to_string()));
-    fmt.insert("ext".into(), serde_json::Value::String(ext.to_string()));
-    fmt.insert("protocol".into(), serde_json::Value::String("https".to_string()));
-    fmt.insert("vcodec".into(), serde_json::Value::String(vcodec));
-    fmt.insert("acodec".into(), serde_json::Value::String(acodec));
-    if let Some(w) = width {
-        fmt.insert("width".into(), serde_json::json!(w));
-    }
-    if let Some(h) = height {
-        fmt.insert("height".into(), serde_json::json!(h));
-    }
-    if let Some(f) = fps {
-        fmt.insert("fps".into(), serde_json::json!(f));
-    }
-    if let Some(k) = kbps {
-        fmt.insert("tbr".into(), serde_json::json!(k));
-        if is_audio_mime {
-            fmt.insert("abr".into(), serde_json::json!(k));
+async fn fetch_innertube_player_from(
+    client: &Client,
+    player_url: &str,
+    vid: &str,
+    session: &InnertubeSession,
+    clients: &[InnertubeClient],
+    cancel: &CancellationToken,
+) -> InnertubeOutcome {
+    for c in clients {
+        if cancel.is_cancelled() {
+            return InnertubeOutcome::Miss;
+        }
+        let Some(body_bytes) = innertube_request_body(vid, c, &session.visitor) else { continue };
+        let mut req = client
+            .post(player_url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", c.user_agent)
+            .header("X-YouTube-Client-Name", c.client_id)
+            .header("X-YouTube-Client-Version", c.client_version)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", format!("https://www.youtube.com/watch?v={vid}"));
+        if !session.cookie.is_empty() {
+            req = req.header("Cookie", &session.cookie);
+        }
+        if !session.visitor.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &session.visitor);
+        }
+        let resp = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return InnertubeOutcome::Miss,
+            r = tokio::time::timeout(Duration::from_secs(8), req.body(body_bytes).send()) => r,
+        } {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let bytes = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return InnertubeOutcome::Miss,
+            b = tokio::time::timeout(Duration::from_secs(8), resp.bytes()) => b,
+        } {
+            Ok(Ok(b)) => b,
+            _ => continue,
+        };
+        let Ok(data) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        let status = data.pointer("/playabilityStatus/status").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = data.pointer("/playabilityStatus/reason").and_then(|v| v.as_str()).unwrap_or("");
+        if is_innertube_auth_block(status, reason) {
+            return InnertubeOutcome::AuthBlocked;
+        }
+        if status != "OK" {
+            continue;
+        }
+        // Let active live streams go through yt-dlp's live HLS/DASH handling.
+        if data.pointer("/videoDetails/isLive").and_then(|v| v.as_bool()) == Some(true) {
+            return InnertubeOutcome::Miss;
+        }
+        // Only accept responses with an HLS master manifest: YouTube enforces a 10 MB
+        // PO-token cap / 403 on anonymous direct `adaptiveFormats` HTTPS URLs,
+        // whereas VisionOS/iOS HLS playlists download completely without PO tokens or cooldowns.
+        let has_hls = data
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+        if has_hls {
+            let _ = c.name;
+            return InnertubeOutcome::Ok(c.user_agent, data);
         }
     }
-    if let Some(len) = content_length.filter(|&n| n > 0) {
-        fmt.insert("filesize".into(), serde_json::json!(len));
-    }
-    if let Some(label) = obj.get("qualityLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        fmt.insert("format_note".into(), serde_json::Value::String(label.to_string()));
-    }
-    fmt.insert(
-        "http_headers".into(),
-        serde_json::json!({
-            "User-Agent": user_agent,
-        }),
-    );
-    Some(serde_json::Value::Object(fmt))
+    InnertubeOutcome::Miss
 }
 
-fn innertube_to_ytdlp_json(video_id: &str, root: &serde_json::Value, user_agent: &str) -> Option<Vec<u8>> {
-    let status = root
-        .get("playabilityStatus")
-        .and_then(|p| p.get("status"))
-        .and_then(|s| s.as_str())
+fn parse_innertube_mime(mime: &str) -> (String, String, String) {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let is_audio = base.starts_with("audio/");
+    let is_video = base.starts_with("video/");
+    let ext = match base.as_str() {
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" | "audio/webm" => "webm",
+        "video/3gpp" => "3gp",
+        _ => {
+            if is_audio { "m4a" } else { "mp4" }
+        }
+    }
+    .to_string();
+
+    let codecs_raw = mime
+        .split("codecs=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .map(str::trim)
         .unwrap_or("");
-    if !status.eq_ignore_ascii_case("OK") {
+    let (vcodec, acodec) = if is_audio {
+        ("none".to_string(), if codecs_raw.is_empty() { "unknown".to_string() } else { codecs_raw.to_string() })
+    } else if is_video {
+        if let Some((vc, ac)) = codecs_raw.split_once(',') {
+            (vc.trim().to_string(), ac.trim().to_string())
+        } else {
+            (if codecs_raw.is_empty() { "unknown".to_string() } else { codecs_raw.to_string() }, "none".to_string())
+        }
+    } else {
+        ("none".to_string(), "none".to_string())
+    };
+    (ext, vcodec, acodec)
+}
+
+fn parse_description_chapters(desc: &str, total_dur: Option<f64>) -> Vec<serde_json::Value> {
+    let mut raw: Vec<(f64, String)> = Vec::new();
+    for line in desc.lines() {
+        let trimmed = line.trim().trim_start_matches(&['-', '•', '*', '(', '['][..]).trim();
+        let mut tokens = trimmed.splitn(2, |c: char| c.is_whitespace());
+        let Some(ts_raw) = tokens.next() else { continue };
+        let Some(rest) = tokens.next() else { continue };
+        let ts = ts_raw.trim_matches(&['(', ')', '[', ']', '-', ':'][..]);
+        let parts: Vec<&str> = ts.split(':').collect();
+        if !(parts.len() == 2 || parts.len() == 3) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let secs = match parts.as_slice() {
+            [m, s] => {
+                let (Ok(m), Ok(s)) = (m.parse::<u64>(), s.parse::<u64>()) else { continue };
+                if s >= 60 { continue; }
+                (m * 60 + s) as f64
+            }
+            [h, m, s] => {
+                let (Ok(h), Ok(m), Ok(s)) = (h.parse::<u64>(), m.parse::<u64>(), s.parse::<u64>()) else { continue };
+                if m >= 60 || s >= 60 { continue; }
+                (h * 3600 + m * 60 + s) as f64
+            }
+            _ => continue,
+        };
+        if let Some(dur) = total_dur
+            && secs >= dur
+        {
+            continue;
+        }
+        let title = rest.trim().trim_start_matches(&['-', '–', '—', ':', '|', '•'][..]).trim();
+        if title.is_empty() {
+            continue;
+        }
+        if raw.last().is_some_and(|(prev, _)| secs <= *prev) {
+            continue;
+        }
+        raw.push((secs, title.to_string()));
+    }
+    if raw.len() < 2 || raw[0].0 > 15.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let start = raw[i].0;
+        let end = raw
+            .get(i + 1)
+            .map(|(s, _)| *s)
+            .or(total_dur)
+            .unwrap_or(start + 1.0)
+            .max(start + 0.1);
+        out.push(serde_json::json!({
+            "start_time": start,
+            "end_time": end,
+            "title": raw[i].1,
+        }));
+    }
+    out
+}
+
+fn youtube_hls_itag(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/itag/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+fn codec_family_tag(codec: Option<&str>) -> &'static str {
+    let c = codec.unwrap_or("").to_ascii_lowercase();
+    if c.starts_with("avc") || c.contains("h264") {
+        "avc"
+    } else if c.starts_with("vp09") || c.starts_with("vp9") {
+        "vp9"
+    } else if c.starts_with("av01") {
+        "av1"
+    } else {
+        ""
+    }
+}
+
+fn parse_attr_value<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let rest = &attrs[i..];
+        let Some(eq) = rest.find('=') else { break };
+        let k = rest[..eq].trim();
+        let val_start = i + eq + 1;
+        let val_rest = attrs[val_start..].trim_start();
+        let trim_off = attrs[val_start..].len() - val_rest.len();
+        let abs_val = val_start + trim_off;
+        let (val, next_i) = if let Some(q) = val_rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            if let Some(end) = val_rest[1..].find(q) {
+                (&val_rest[1..1 + end], abs_val + 1 + end + 1)
+            } else {
+                (&val_rest[1..], attrs.len())
+            }
+        } else if let Some(comma) = val_rest.find(',') {
+            (val_rest[..comma].trim(), abs_val + comma + 1)
+        } else {
+            (val_rest.trim(), attrs.len())
+        };
+        if k == key {
+            return Some(val);
+        }
+        i = next_i;
+    }
+    None
+}
+
+struct ParsedHlsMaster {
+    variants: Vec<FormatInfo>,
+    audios: Vec<FormatInfo>,
+}
+
+fn parse_hls_master(base_url: &str, text: &str) -> Option<ParsedHlsMaster> {
+    let base = engine::Url::parse(base_url).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    if !lines.next().is_some_and(|l| l.starts_with("#EXTM3U")) {
         return None;
     }
+    let mut variants = Vec::new();
+    let mut audios = Vec::new();
+    let mut pending_inf: Option<&str> = None;
 
-    let details = root.get("videoDetails")?;
-    let duration_secs = details
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let mtype = parse_attr_value(rest, "TYPE").unwrap_or("").to_ascii_uppercase();
+            let Some(uri_raw) = parse_attr_value(rest, "URI").filter(|u| !u.is_empty()) else { continue };
+            let Ok(abs_url) = base.join(uri_raw) else { continue };
+            let lang = parse_attr_value(rest, "LANGUAGE").map(str::trim).filter(|s| !s.is_empty());
+            let name = parse_attr_value(rest, "NAME").map(str::trim).filter(|s| !s.is_empty());
+            let is_default = parse_attr_value(rest, "DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+
+            if mtype == "AUDIO" {
+                let idx = audios.len();
+                let fid = format!("hls-a-{}-{}", lang.unwrap_or("und").to_ascii_lowercase(), idx);
+                let note = name.map(|n| {
+                    if is_default && !n.to_ascii_lowercase().contains("default") {
+                        format!("{n} (Default)")
+                    } else {
+                        n.to_string()
+                    }
+                });
+                audios.push(FormatInfo {
+                    format_id: Some(fid),
+                    url: Some(abs_url.to_string()),
+                    ext: Some("m4a".into()),
+                    protocol: Some("m3u8_native".into()),
+                    filesize: None,
+                    filesize_approx: None,
+                    vcodec: Some("none".into()),
+                    acodec: Some("mp4a.40.2".into()),
+                    width: None,
+                    height: None,
+                    fps: None,
+                    tbr: None,
+                    abr: None,
+                    format_note: note,
+                    http_headers: None,
+                    cookies: None,
+                    language: lang.map(str::to_string),
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending_inf = Some(rest);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(inf) = pending_inf.take() {
+            let Ok(abs_url) = base.join(line) else { continue };
+            let (width, height) = parse_attr_value(inf, "RESOLUTION")
+                .and_then(|r| {
+                    let (w, h) = r.split_once('x').or_else(|| r.split_once('X'))?;
+                    Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+                })
+                .map(|(w, h)| (Some(w), Some(h)))
+                .unwrap_or((None, None));
+            let bw_kbps = parse_attr_value(inf, "AVERAGE-BANDWIDTH")
+                .or_else(|| parse_attr_value(inf, "BANDWIDTH"))
+                .and_then(|b| b.parse::<f64>().ok())
+                .filter(|&b| b > 0.0)
+                .map(|b| b / 1000.0);
+            let fps = parse_attr_value(inf, "FRAME-RATE").and_then(|f| f.parse::<f32>().ok()).filter(|&f| f > 0.0);
+            let (vcodec, acodec_raw) = parse_attr_value(inf, "CODECS")
+                .map(split_hls_codecs)
+                .unwrap_or((None, None));
+            let has_audio_group = parse_attr_value(inf, "AUDIO").is_some();
+            let acodec = if has_audio_group {
+                Some("none".into())
+            } else {
+                acodec_raw
+            };
+            let idx = variants.len();
+            variants.push(FormatInfo {
+                format_id: Some(format!("hls-v-{idx}")),
+                url: Some(abs_url.to_string()),
+                ext: Some("mp4".into()),
+                protocol: Some("m3u8_native".into()),
+                filesize: None,
+                filesize_approx: None,
+                vcodec,
+                acodec,
+                width,
+                height,
+                fps,
+                tbr: bw_kbps,
+                abr: None,
+                format_note: None,
+                http_headers: None,
+                cookies: None,
+                language: None,
+            });
+        }
+    }
+
+    if variants.is_empty() && audios.is_empty() {
+        return None;
+    }
+    Some(ParsedHlsMaster { variants, audios })
+}
+
+fn innertube_hls_to_extract_json(
+    vid: &str,
+    client_ua: &str,
+    data: &serde_json::Value,
+    hls_url: &str,
+    hls_text: &str,
+) -> Option<(Extract, Vec<u8>)> {
+    let details = data.get("videoDetails")?;
+    let parsed_hls = parse_hls_master(hls_url, hls_text)?;
+    let id = details.get("videoId").and_then(|v| v.as_str()).unwrap_or(vid);
+    let title = details.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(id);
+    let author = details.get("author").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let duration = details
         .get("lengthSeconds")
         .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
-        .unwrap_or(0.0);
-    let is_live = details.get("isLiveContent").and_then(|v| v.as_bool()).unwrap_or(false) && duration_secs <= 0.0;
-    if is_live {
-        return None;
-    }
+        .filter(|&d| d > 0.0);
+    let is_live = details.get("isLive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let was_live = !is_live && details.get("isLiveContent").and_then(|v| v.as_bool()).unwrap_or(false);
+    let thumbnail = details
+        .pointer("/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let u = t.get("url")?.as_str()?;
+                    let w = t.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some((w, u))
+                })
+                .max_by_key(|(w, _)| *w)
+                .map(|(_, u)| u.to_string())
+        });
 
-    let streaming = root.get("streamingData")?;
-    let mut formats = Vec::new();
-    for key in ["adaptiveFormats", "formats"] {
-        if let Some(arr) = streaming.get(key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(f) = innertube_format_to_ytdlp(item, user_agent) {
-                    formats.push(f);
+    // Build size and quality-tier hints from adaptiveFormats (same video, exact byte sizes
+    // and YouTube's canonical qualityLabel such as "2160p" for 3000x2000 3:2 streams) so the
+    // dialog shows accurate labels and tight size estimates before HLS `/clen/` probing completes.
+    let mut video_size_hints: HashMap<(u32, &'static str, bool), u64> = HashMap::new();
+    let mut video_tier_by_dims: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut video_tier_by_height: HashMap<u32, u32> = HashMap::new();
+    let mut audio_low_size: Option<u64> = None;
+    let mut audio_high_size: Option<u64> = None;
+    if let Some(arr) = data.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
+        for f in arr {
+            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            let (_, vcodec, acodec) = parse_innertube_mime(mime);
+            if vcodec != "none"
+                && let Some(h) = f.get("height").and_then(|v| v.as_u64()).map(|v| v as u32)
+                && let Some(note) = f.get("qualityLabel").and_then(|v| v.as_str())
+                && let Some(tier) = parse_note_tier(note)
+            {
+                if let Some(w) = f.get("width").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                    video_tier_by_dims.entry((w, h)).or_insert(tier);
+                }
+                video_tier_by_height.entry(h).or_insert(tier);
+            }
+            let Some(clen) = f
+                .get("contentLength")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                .filter(|&n| n > 0)
+            else {
+                continue;
+            };
+            if vcodec != "none" {
+                if let Some(h) = f.get("height").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                    let fam = codec_family_tag(Some(&vcodec));
+                    let hfr = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0) >= 48.0;
+                    video_size_hints.entry((h, fam, hfr)).and_modify(|s| *s = (*s).max(clen)).or_insert(clen);
+                }
+            } else if acodec != "none" && mime.starts_with("audio/mp4") {
+                let br = f.get("averageBitrate").or_else(|| f.get("bitrate")).and_then(|v| v.as_u64()).unwrap_or(0);
+                if br > 0 && br < 80_000 {
+                    audio_low_size = Some(audio_low_size.map_or(clen, |s| s.max(clen)));
+                } else {
+                    audio_high_size = Some(audio_high_size.map_or(clen, |s| s.max(clen)));
                 }
             }
         }
+    }
+
+    let mut audio_fid_counts: HashMap<String, usize> = HashMap::new();
+    for a in &parsed_hls.audios {
+        let Some(url) = a.url.as_deref() else { continue };
+        let base = youtube_hls_itag(url).or_else(|| a.format_id.clone()).unwrap_or_else(|| "hls-a".into());
+        *audio_fid_counts.entry(base).or_insert(0) += 1;
+    }
+    let mut audio_fid_seen: HashMap<String, usize> = HashMap::new();
+
+    let mut formats = Vec::new();
+    for a in parsed_hls.audios {
+        let Some(url) = a.url.as_deref() else { continue };
+        let itag = youtube_hls_itag(url);
+        let base_fid = itag.clone().or(a.format_id).unwrap_or_else(|| "hls-a".into());
+        let fid = if audio_fid_counts.get(&base_fid).copied().unwrap_or(0) > 1 {
+            let n = audio_fid_seen.entry(base_fid.clone()).or_insert(0);
+            let out = format!("{base_fid}-{n}");
+            *n += 1;
+            out
+        } else {
+            base_fid
+        };
+        let is_low = itag.as_deref() == Some("233");
+        let abr = if is_low { 48.0 } else { 128.0 };
+        let est_sz = if is_low {
+            audio_low_size.or_else(|| duration.map(|d| (abr * 1000.0 / 8.0 * d) as u64))
+        } else {
+            audio_high_size.or_else(|| duration.map(|d| (abr * 1000.0 / 8.0 * d) as u64))
+        };
+        formats.push(serde_json::json!({
+            "format_id": fid,
+            "url": url,
+            "ext": "m4a",
+            "protocol": "m3u8_native",
+            "filesize": null,
+            "filesize_approx": est_sz,
+            "vcodec": "none",
+            "acodec": if is_low { "mp4a.40.5" } else { "mp4a.40.2" },
+            "width": null,
+            "height": null,
+            "fps": null,
+            "tbr": abr,
+            "abr": abr,
+            "format_note": a.format_note,
+            "http_headers": { "User-Agent": client_ua },
+            "language": a.language,
+        }));
+    }
+
+    let mut video_fid_counts: HashMap<String, usize> = HashMap::new();
+    for v in &parsed_hls.variants {
+        let Some(url) = v.url.as_deref() else { continue };
+        let base = youtube_hls_itag(url).or_else(|| v.format_id.clone()).unwrap_or_else(|| "hls-v".into());
+        *video_fid_counts.entry(base).or_insert(0) += 1;
+    }
+    let mut video_fid_seen: HashMap<String, usize> = HashMap::new();
+
+    for v in parsed_hls.variants {
+        let Some(url) = v.url.as_deref() else { continue };
+        let base_fid = youtube_hls_itag(url).or(v.format_id).unwrap_or_else(|| "hls-v".into());
+        let fid = if video_fid_counts.get(&base_fid).copied().unwrap_or(0) > 1 {
+            let n = video_fid_seen.entry(base_fid.clone()).or_insert(0);
+            let out = format!("{base_fid}-{n}");
+            *n += 1;
+            out
+        } else {
+            base_fid
+        };
+        let fam = codec_family_tag(v.vcodec.as_deref());
+        let hfr = v.fps.unwrap_or(0.0) >= 48.0;
+        let est_sz = v
+            .height
+            .and_then(|h| video_size_hints.get(&(h, fam, hfr)).copied().or_else(|| video_size_hints.get(&(h, fam, !hfr)).copied()));
+        let format_note = v.format_note.clone().or_else(|| {
+            let tier = v
+                .width
+                .zip(v.height)
+                .and_then(|dims| video_tier_by_dims.get(&dims).copied())
+                .or_else(|| v.height.and_then(|h| video_tier_by_height.get(&h).copied()))?;
+            Some(format!("{tier}p"))
+        });
+        formats.push(serde_json::json!({
+            "format_id": fid,
+            "url": url,
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "filesize": null,
+            "filesize_approx": est_sz,
+            "vcodec": v.vcodec,
+            "acodec": v.acodec.unwrap_or_else(|| "none".into()),
+            "width": v.width,
+            "height": v.height,
+            "fps": v.fps,
+            "tbr": v.tbr,
+            "abr": null,
+            "format_note": format_note,
+            "http_headers": { "User-Agent": client_ua },
+            "language": null,
+        }));
     }
     if formats.is_empty() {
         return None;
     }
 
-    let title = details
-        .get("title")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Untitled");
-    let author = details
-        .get("author")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty());
-
-    let mut thumbnails = Vec::new();
-    if let Some(arr) = details
-        .get("thumbnail")
-        .and_then(|t| t.get("thumbnails"))
+    let mut subs_map = serde_json::Map::new();
+    if let Some(tracks) = data
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
         .and_then(|v| v.as_array())
     {
-        for th in arr {
-            if let Some(u) = th.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let mut entry = serde_json::Map::new();
-                entry.insert("url".into(), serde_json::Value::String(u.to_string()));
-                if let Some(w) = th.get("width").and_then(|v| v.as_u64()) {
-                    entry.insert("width".into(), serde_json::json!(w));
-                }
-                if let Some(h) = th.get("height").and_then(|v| v.as_u64()) {
-                    entry.insert("height".into(), serde_json::json!(h));
-                }
-                thumbnails.push(serde_json::Value::Object(entry));
+        for t in tracks {
+            if t.get("kind").and_then(|v| v.as_str()) == Some("asr") {
+                continue;
             }
+            let Some(base_url) = t.get("baseUrl").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
+                continue;
+            };
+            let Some(lang) = t.get("languageCode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let vtt_url = if base_url.contains("fmt=") {
+                base_url.to_string()
+            } else if base_url.contains('?') {
+                format!("{base_url}&fmt=vtt")
+            } else {
+                format!("{base_url}?fmt=vtt")
+            };
+            let name = t
+                .pointer("/name/simpleText")
+                .and_then(|v| v.as_str())
+                .or_else(|| t.pointer("/name/runs/0/text").and_then(|v| v.as_str()))
+                .unwrap_or(lang);
+            subs_map.insert(
+                lang.to_string(),
+                serde_json::json!([{
+                    "ext": "vtt",
+                    "name": name,
+                    "url": vtt_url,
+                }]),
+            );
         }
     }
-    if thumbnails.is_empty() {
-        thumbnails.push(serde_json::json!({
-            "url": format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
-            "width": 480,
-            "height": 360,
-        }));
+
+    let chapters = details
+        .get("shortDescription")
+        .and_then(|v| v.as_str())
+        .map(|d| parse_description_chapters(d, duration))
+        .unwrap_or_default();
+
+    let mut root = serde_json::json!({
+        "id": id,
+        "title": title,
+        "ext": "mp4",
+        "uploader": author,
+        "channel": author,
+        "duration": duration,
+        "thumbnail": thumbnail,
+        "extractor_key": "Youtube",
+        "is_live": is_live,
+        "was_live": was_live,
+        "formats": formats,
+    });
+    if !subs_map.is_empty() {
+        root["subtitles"] = serde_json::Value::Object(subs_map);
+    }
+    if !chapters.is_empty() {
+        root["chapters"] = serde_json::Value::Array(chapters);
     }
 
-    let mut extract = serde_json::Map::new();
-    extract.insert("id".into(), serde_json::Value::String(video_id.to_string()));
-    extract.insert("title".into(), serde_json::Value::String(title.to_string()));
-    extract.insert("extractor_key".into(), serde_json::Value::String("Youtube".to_string()));
-    if duration_secs > 0.0 {
-        extract.insert("duration".into(), serde_json::json!(duration_secs));
-    }
-    if let Some(a) = author {
-        extract.insert("channel".into(), serde_json::Value::String(a.to_string()));
-        extract.insert("uploader".into(), serde_json::Value::String(a.to_string()));
-    }
-    extract.insert("thumbnails".into(), serde_json::Value::Array(thumbnails));
-    extract.insert("formats".into(), serde_json::Value::Array(formats));
-
-    serde_json::to_vec(&serde_json::Value::Object(extract)).ok()
+    let raw = serde_json::to_vec(&root).ok()?;
+    let parsed: Extract = serde_json::from_slice(&raw).ok()?;
+    extract_has_playable_media(&parsed).then_some((parsed, raw))
 }
 
-async fn fetch_innertube_inspection(
-    client: Client,
-    url: String,
-    video_id: String,
-    c: &'static InnerTubeClient,
-) -> Option<VideoInspection> {
-    let body_bytes = innertube_request_body(&video_id, c)?;
-    let resp = send_innertube_post(&client, c, body_bytes).await?;
+async fn fetch_innertube_hls_text(
+    client: &Client,
+    hls_url: &str,
+    client_ua: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let req = client.get(hls_url).header("User-Agent", client_ua);
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        r = tokio::time::timeout(Duration::from_secs(8), req.send()) => r.ok()?.ok()?,
+    };
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = tokio::time::timeout(INNERTUBE_TIMEOUT, resp.bytes()).await.ok()?.ok()?;
-    let root = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    let raw_json = innertube_to_ytdlp_json(&video_id, &root, c.user_agent)?;
-    let mut info = parse_inspection(&url, &raw_json).ok()?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        t = tokio::time::timeout(Duration::from_secs(8), resp.text()) => t.ok()?.ok(),
+    }
+}
+
+async fn try_youtube_innertube_extract(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    phase: Option<&phase::Phase>,
+    cancel: &CancellationToken,
+) -> Option<(Extract, Vec<u8>)> {
+    if !cookies.trim().is_empty() || cancel.is_cancelled() {
+        return None;
+    }
+    let vid = youtube_id(url).filter(|id| is_valid_yt_video_id(id))?;
+    set_step(phase, "SDM", "Fetching video metadata");
+    let primary_clients = &INNERTUBE_CLIENTS[..1];
+    let last_resort = &INNERTUBE_CLIENTS[1..];
+
+    let session = get_or_fetch_innertube_session(client, false, cancel).await?;
+    let outcome = match fetch_innertube_player_from(client, YT_PLAYER_URL, &vid, &session, primary_clients, cancel).await {
+        InnertubeOutcome::Ok(ua, data) => InnertubeOutcome::Ok(ua, data),
+        InnertubeOutcome::AuthBlocked => return None,
+        InnertubeOutcome::Miss => {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let fresh = get_or_fetch_innertube_session(client, true, cancel).await?;
+            match fetch_innertube_player_from(client, YT_PLAYER_URL, &vid, &fresh, primary_clients, cancel).await {
+                InnertubeOutcome::Ok(ua, data) => InnertubeOutcome::Ok(ua, data),
+                InnertubeOutcome::AuthBlocked => return None,
+                InnertubeOutcome::Miss => {
+                    fetch_innertube_player_from(client, YT_PLAYER_URL, &vid, &fresh, last_resort, cancel).await
+                }
+            }
+        }
+    };
+    let InnertubeOutcome::Ok(ua, data) = outcome else {
+        return None;
+    };
+    let hls_url = data.pointer("/streamingData/hlsManifestUrl").and_then(|v| v.as_str())?;
+    set_step(phase, "SDM", "Reading stream manifest");
+    let hls_text = fetch_innertube_hls_text(client, hls_url, ua, cancel).await?;
+    innertube_hls_to_extract_json(&vid, ua, &data, hls_url, &hls_text)
+}
+
+async fn try_youtube_innertube_inspect(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    phase: Option<&phase::Phase>,
+    cancel: &CancellationToken,
+) -> Option<VideoInspection> {
+    let (_extract, raw) = try_youtube_innertube_extract(client, url, cookies, phase, cancel).await?;
+    set_step(phase, "SDM", "Parsing video formats");
+    let mut info = parse_inspection(url, &raw).ok()?;
     if info.qualities.is_empty() {
         return None;
     }
@@ -3044,69 +3624,100 @@ async fn fetch_innertube_inspection(
     Some(info)
 }
 
-/// Pure-Rust YouTube InnerTube fast-path extractor (~200-400ms, zero Python/yt-dlp subprocess).
-/// Races `ANDROID_VR` and `IOS` concurrently (falling back to `ANDROID` if needed) so the
-/// fastest healthy endpoint populates the quality list immediately.
-async fn youtube_fast_inspect(
-    client: &Client,
-    url: &str,
-    cancel: &CancellationToken,
-) -> Option<VideoInspection> {
-    let video_id = youtube_id(url)?;
-    if video_id.len() != 11 || cancel.is_cancelled() {
-        return None;
+fn select_innertube_format_expr(extract: &mut Extract, format_expr: &str) -> bool {
+    let Some(formats) = extract.formats.as_deref() else { return false };
+    let expr = format_expr.trim();
+    if expr.is_empty() {
+        return false;
     }
-
-    let (fast_pair, rest) = INNERTUBE_CLIENTS.split_at(INNERTUBE_CLIENTS.len().min(2));
-    let mut set = JoinSet::new();
-    for c in fast_pair {
-        set.spawn(fetch_innertube_inspection(
-            client.clone(),
-            url.to_string(),
-            video_id.clone(),
-            c,
-        ));
-    }
-
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            res = set.join_next() => res,
-        };
-        match next {
-            Some(Ok(Some(info))) => return Some(info),
-            Some(_) => continue,
-            None => break,
+    let parts: Vec<&str> = expr.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if !parts.is_empty() && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        let mut matched = Vec::with_capacity(parts.len());
+        for pid in &parts {
+            if let Some(f) = formats.iter().find(|f| f.format_id.as_deref() == Some(*pid) && f.is_http_or_hls()) {
+                matched.push(f.clone());
+            } else {
+                return false;
+            }
+        }
+        if matched.len() >= 2 {
+            let ext = choose_mux_ext(&matched[0], &matched[1]);
+            extract.ext = Some(ext);
+            extract.requested_formats = Some(matched);
+            return true;
+        } else if let Some(single) = matched.into_iter().next() {
+            extract.ext = single.ext.clone();
+            extract.url = single.url.clone();
+            extract.protocol = single.protocol.clone();
+            extract.filesize = single.filesize;
+            extract.filesize_approx = single.filesize_approx;
+            extract.http_headers = single.http_headers.clone();
+            extract.requested_formats = None;
+            return true;
         }
     }
-
-    if rest.is_empty() || cancel.is_cancelled() {
-        return None;
-    }
-
-    let mut fallback = JoinSet::new();
-    for c in rest {
-        fallback.spawn(fetch_innertube_inspection(
-            client.clone(),
-            url.to_string(),
-            video_id.clone(),
-            c,
-        ));
-    }
-
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            res = fallback.join_next() => res,
+    let max_h: Option<u32> = if expr.contains("height<=2160") {
+        Some(2160)
+    } else if expr.contains("height<=1080") {
+        Some(1080)
+    } else if expr.contains("height<=720") {
+        Some(720)
+    } else if expr.contains("height<=480") {
+        Some(480)
+    } else {
+        None
+    };
+    let audio_only = expr.starts_with("bestaudio") || expr.starts_with("ba/") || expr == "ba";
+    let audios: Vec<&FormatInfo> = formats
+        .iter()
+        .filter(|f| f.is_http_or_hls() && f.has_audio() && !f.has_video())
+        .collect();
+    if audio_only {
+        let Some(a) = pick_best_audio(&audios, true).or_else(|| pick_best_audio(&audios, false)) else {
+            return false;
         };
-        match next {
-            Some(Ok(Some(info))) => return Some(info),
-            Some(_) => continue,
-            None => return None,
-        }
+        extract.ext = a.ext.clone();
+        extract.url = a.url.clone();
+        extract.protocol = a.protocol.clone();
+        extract.filesize = a.filesize;
+        extract.filesize_approx = a.filesize_approx;
+        extract.http_headers = a.http_headers.clone();
+        extract.requested_formats = None;
+        return true;
     }
+    if expr.starts_with("bestvideo") || expr.starts_with("bv") || expr == "best" || expr == "b" {
+        let best_v = formats
+            .iter()
+            .filter(|f| f.is_http_or_hls() && f.has_video() && max_h.is_none_or(|mh| f.height.unwrap_or(0) <= mh))
+            .max_by_key(|f| {
+                (
+                    f.height.unwrap_or(0),
+                    usize::from(f.ext.as_deref() == Some("mp4")),
+                    f.fps.map(|v| v.round() as u32).unwrap_or(0),
+                    f.tbr.unwrap_or(0.0).round() as u64,
+                )
+            });
+        let Some(v) = best_v else { return false };
+        if v.has_audio() {
+            extract.ext = v.ext.clone();
+            extract.url = v.url.clone();
+            extract.protocol = v.protocol.clone();
+            extract.filesize = v.filesize;
+            extract.filesize_approx = v.filesize_approx;
+            extract.http_headers = v.http_headers.clone();
+            extract.requested_formats = None;
+            return true;
+        }
+        let want_mp4 = v.ext.as_deref() == Some("mp4");
+        let Some(a) = pick_best_audio(&audios, want_mp4).or_else(|| pick_best_audio(&audios, !want_mp4)) else {
+            return false;
+        };
+        let ext = choose_mux_ext(v, a);
+        extract.ext = Some(ext);
+        extract.requested_formats = Some(vec![v.clone(), a.clone()]);
+        return true;
+    }
+    false
 }
 
 const INNERTUBE_NEXT_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
@@ -4068,7 +4679,7 @@ async fn inspect_with_phase_mode(
         }
     } else if !flat_playlist && youtube_id(url).is_some() {
         phase.set_detail("Fetching YouTube formats");
-        if let Some(fast_info) = youtube_fast_inspect(client, url, cancel).await {
+        if let Some(fast_info) = try_youtube_innertube_inspect(client, url, cookies, Some(phase), cancel).await {
             return Ok(Some(fast_info));
         }
         if cancel.is_cancelled() {
@@ -5399,12 +6010,27 @@ async fn extract_json(
     ytdlp: &mut PathBuf,
     url: &str,
     format_expr: &str,
+    fallback_format_expr: &str,
     headers: &[(String, String)],
     cookies: &str,
+    skip_innertube: bool,
     phase: &phase::Phase,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<(Extract, Vec<u8>)>> {
-    let Some((extract, raw, _)) = run_ytdlp_json(client, ytdlp, url, Some(format_expr), headers, cookies, Some(phase), cancel).await? else {
+    // Tier 1: fast native YouTube VisionOS HLS path on direct download or fresh start.
+    if !skip_innertube
+        && let Some((mut extract, raw)) = try_youtube_innertube_extract(client, url, cookies, Some(phase), cancel).await
+        && (select_innertube_format_expr(&mut extract, format_expr)
+            || (fallback_format_expr != format_expr && select_innertube_format_expr(&mut extract, fallback_format_expr)))
+    {
+        return Ok(Some((extract, raw)));
+    }
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let Some((extract, raw, _)) =
+        run_ytdlp_json(client, ytdlp, url, Some(fallback_format_expr), headers, cookies, Some(phase), cancel).await?
+    else {
         return Ok(None);
     };
     Ok(Some((extract, raw)))
@@ -6993,6 +7619,7 @@ async fn download_with_tools(
     let mut prior_received = 0u64;
     let mut refreshes_left = 1u8;
     let mut cooldown_retried = false;
+    let mut skip_innertube = false;
     let mut extracted_at: Option<std::time::Instant>;
 
     let mut last_target_height: Option<u32> = opts
@@ -7012,7 +7639,20 @@ async fn download_with_tools(
             cooldown_retried = false;
             set_stage(&phase, phase::EXTRACTING);
             let safe_fmt_expr = ytdlp_fallback_format_expr(url, fmt_expr, last_target_height);
-            let Some((extract, raw_json)) = extract_json(client, &mut ytdlp_bin, url, &safe_fmt_expr, &headers, &cookies, &phase, &cancel).await? else {
+            let Some((extract, raw_json)) = extract_json(
+                client,
+                &mut ytdlp_bin,
+                url,
+                fmt_expr,
+                &safe_fmt_expr,
+                &headers,
+                &cookies,
+                skip_innertube,
+                &phase,
+                &cancel,
+            )
+            .await?
+            else {
                 set_stage(&phase, phase::IDLE);
                 return Ok(Outcome::Paused);
             };
@@ -7234,6 +7874,7 @@ async fn download_with_tools(
                 }
                 if is_url_expiry(&e) && refreshes_left > 0 {
                     refreshes_left -= 1;
+                    skip_innertube = true;
                     continue;
                 }
                 if is_native_unsupported(&e) || (is_http_403(&e) && tiktok_video_id(url).is_some()) {
@@ -9807,10 +10448,10 @@ exit 1
                 }
             },
             "streamingData": {
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/1/file/index.m3u8",
                 "adaptiveFormats": [
                     {
                         "itag": 137,
-                        "url": "https://rr1.googlevideo.com/videoplayback?id=1",
                         "mimeType": "video/mp4; codecs=\"avc1.640028\"",
                         "width": 1920,
                         "height": 1080,
@@ -9821,74 +10462,68 @@ exit 1
                     },
                     {
                         "itag": 140,
-                        "url": "https://rr1.googlevideo.com/videoplayback?id=2",
                         "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
                         "bitrate": 128000,
                         "contentLength": "3400000"
                     }
-                ],
-                "formats": [
-                    {
-                        "itag": 18,
-                        "url": "https://rr1.googlevideo.com/videoplayback?id=3",
-                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
-                        "width": 640,
-                        "height": 360,
-                        "fps": 30,
-                        "bitrate": 600000,
-                        "contentLength": "15000000",
-                        "qualityLabel": "360p"
-                    }
                 ]
             }
         });
+        let hls_master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080,FRAME-RATE=30,CODECS=\"avc1.640028\",AUDIO=\"a\"
+https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360,FRAME-RATE=30,CODECS=\"avc1.42001E\",AUDIO=\"a\"
+https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/93/index.m3u8
+";
 
-        let raw = innertube_to_ytdlp_json("dQw4w9WgXcQ", &sample, INNERTUBE_CLIENTS[0].user_agent)
-            .expect("should convert InnerTube response to yt-dlp JSON");
+        let (_extract, raw) = innertube_hls_to_extract_json(
+            "dQw4w9WgXcQ",
+            INNERTUBE_CLIENTS[0].user_agent,
+            &sample,
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/id/1/file/index.m3u8",
+            hls_master,
+        )
+        .expect("should convert VisionOS InnerTube HLS response to yt-dlp JSON");
         let info = parse_inspection("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &raw)
-            .expect("parse_inspection should succeed on synthetic JSON");
+            .expect("parse_inspection should succeed on synthetic HLS JSON");
         assert_eq!(info.title, "Sample Fast YouTube Video");
         assert_eq!(info.extractor, "Youtube");
         assert_eq!(info.artist.as_deref(), Some("Test Channel"));
         assert!(!info.qualities.is_empty());
         assert!(info.qualities.iter().any(|q| q.label.contains("1080p")));
         assert!(info.qualities.iter().all(|q| q.pre_extract.is_some()));
+        assert!(info.qualities.iter().all(|q| q.proto == "HLS"));
     }
 
     #[test]
-    fn innertube_rejects_unplayable_and_live_responses() {
-        let login_req = serde_json::json!({
-            "playabilityStatus": { "status": "LOGIN_REQUIRED" },
-            "videoDetails": { "title": "Private", "lengthSeconds": "100" },
-            "streamingData": { "formats": [] }
-        });
-        assert!(innertube_to_ytdlp_json("dQw4w9WgXcQ", &login_req, "ua").is_none());
+    fn innertube_rejects_auth_blocks_and_empty_hls() {
+        assert!(is_innertube_auth_block("LOGIN_REQUIRED", "Sign in to confirm your age"));
+        assert!(is_innertube_auth_block("UNPLAYABLE", "Join this channel to get access to members-only content"));
+        assert!(!is_innertube_auth_block("OK", ""));
 
-        let live = serde_json::json!({
-            "playabilityStatus": { "status": "OK" },
-            "videoDetails": { "title": "Live", "lengthSeconds": "0", "isLiveContent": true },
-            "streamingData": {
-                "formats": [{
-                    "itag": 18,
-                    "url": "https://rr1.googlevideo.com/videoplayback",
-                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""
-                }]
-            }
+        let sample = serde_json::json!({
+            "videoDetails": { "videoId": "dQw4w9WgXcQ", "title": "Empty" }
         });
-        assert!(innertube_to_ytdlp_json("dQw4w9WgXcQ", &live, "ua").is_none());
+        assert!(
+            innertube_hls_to_extract_json("dQw4w9WgXcQ", "ua", &sample, "https://example.com/m.m3u8", "not m3u8")
+                .is_none()
+        );
     }
 
     #[test]
     fn innertube_clients_build_valid_request_bodies() {
-        assert!(INNERTUBE_CLIENTS.len() >= 3);
+        assert!(INNERTUBE_CLIENTS.len() >= 2);
         for c in INNERTUBE_CLIENTS {
-            let bytes = innertube_request_body("dQw4w9WgXcQ", c).expect("request body should serialize");
+            let bytes = innertube_request_body("dQw4w9WgXcQ", c, "VISITOR123").expect("request body should serialize");
             let v: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
             assert_eq!(v["videoId"], "dQw4w9WgXcQ");
             let client = &v["context"]["client"];
-            assert_eq!(client["clientName"], c.name);
-            assert_eq!(client["clientVersion"], c.version);
-            if let Some(sdk) = c.android_sdk_version {
+            assert_eq!(client["clientName"], c.client_name);
+            assert_eq!(client["clientVersion"], c.client_version);
+            assert_eq!(client["visitorData"], "VISITOR123");
+            if let Some(sdk) = c.android_sdk {
                 assert_eq!(client["androidSdkVersion"], sdk);
             } else {
                 assert!(client.get("androidSdkVersion").is_none());

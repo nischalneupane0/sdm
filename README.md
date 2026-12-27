@@ -58,6 +58,15 @@
 
 ## 📦 Installation
 
+### One-Click Direct Downloads
+
+| Asset | Direct Download |
+| :--- | :--- |
+| **Windows (x64)** | [Download `sdm-windows-x86_64.exe`](https://github.com/nischalneupane0/sdm/releases/latest/download/sdm-windows-x86_64.exe) |
+| **Linux (x64)** | [Download `sdm-linux-x86_64`](https://github.com/nischalneupane0/sdm/releases/latest/download/sdm-linux-x86_64) |
+| **Browser Extension (Chrome / Edge / Brave)** | [Download `sdm-extension.zip`](https://github.com/nischalneupane0/sdm/releases/latest/download/sdm-extension.zip) |
+| **All Release Files & Checksums** | [View Latest Release](https://github.com/nischalneupane0/sdm/releases/latest) |
+
 ### Quick Install (Windows PowerShell)
 
 ```powershell
@@ -109,17 +118,18 @@ curl -fsSL https://raw.githubusercontent.com/nischalneupane0/sdm/main/scripts/in
 
 ## 🧩 Browser Extension (Load Unpacked)
 
-This repository includes the ready-to-load unpacked extension in the [`sdm_extension/`](sdm_extension) folder.
+Download the pre-packaged extension zip with a single click: **[`sdm-extension.zip`](https://github.com/nischalneupane0/sdm/releases/latest/download/sdm-extension.zip)** (or use the [`sdm_extension/`](sdm_extension) folder directly from this repository).
 
-1. Open your browser's **Extensions** page:
+1. **Download & extract** [`sdm-extension.zip`](https://github.com/nischalneupane0/sdm/releases/latest/download/sdm-extension.zip) into a permanent folder (keep that folder where it is so the browser doesn't lose the extension).
+2. Open your browser's **Extensions** page:
    - **Chrome:** `chrome://extensions`
    - **Edge:** `edge://extensions`
    - **Brave:** `brave://extensions`
-2. Turn on **Developer mode** in the top-right corner.
-3. Click **Load unpacked** and select the **`sdm_extension/`** folder (the one containing `manifest.json`). Keep that folder where it is so the browser doesn't lose the extension.
-4. Open **SDM → Browser Extension** and click **Link Browsers** / **Re-link Browsers** if the popup shows **Offline**.
-5. Pin the **SDM** icon to your toolbar for one-click access.
-6. *(Optional)* Disable or remove any older Chrome Web Store copy so downloads aren't intercepted twice.
+3. Turn on **Developer mode** in the top-right corner.
+4. Click **Load unpacked** and select the extracted folder (the one containing `manifest.json`).
+5. Open **SDM → Browser Extension** and click **Link Browsers** / **Re-link Browsers** if the popup shows **Offline**.
+6. Pin the **SDM** icon to your toolbar for one-click access.
+7. *(Optional)* Disable or remove any older Chrome Web Store copy so downloads aren't intercepted twice.
 
 > **Updating the unpacked extension:** After pulling or replacing files inside `sdm_extension/`, open `chrome://extensions` and click the **Reload** icon on **SDM Download Capture**.
 
@@ -172,8 +182,7 @@ sdm/
 ├── crates/engine    # HTTP/1.1 multi-range engine, dynamic splitting & rate limiter
 ├── crates/app       # `sdm` binary: Slint UI, InnerTube fast path, yt-dlp/ffmpeg integration, IPC
 ├── crates/testkit   # Shared test support
-├── extension/       # Extension source code & unit tests
-└── sdm_extension/   # Ready-to-load unpacked Chromium extension (manifest v3)
+└── sdm_extension/   # Chromium extension (manifest v3) source & unit tests
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for a deep dive into the segment-stealing algorithm, IPC protocol, and testing harness.

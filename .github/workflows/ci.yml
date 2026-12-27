@@ -155,8 +155,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { path: dist, pattern: 'sdm-*', merge-multiple: true }
+      - name: Package browser extension
+        run: sh scripts/pack-extension.sh --unpacked
       - run: cd dist && sha256sum sdm-* > SHA256SUMS
       - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
         env:

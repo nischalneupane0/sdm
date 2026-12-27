@@ -1,12 +1,12 @@
 #!/bin/sh
 # Smart Download Manager (SDM) installer for Linux
-#   curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/nischalneupane0/sdm/main/scripts/install.sh | sh
 #
 # Environment:
 #   NO_COLOR=1   disable colored output
 set -eu
 
-repo="rohityadav-sas/sdm"
+repo="nischalneupane0/sdm"
 dir="$HOME/.local/bin"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
