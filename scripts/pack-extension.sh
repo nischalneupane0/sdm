@@ -4,12 +4,13 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n1)
-ext="$root/extension"
+ext="$root/sdm_extension"
 out="$root/dist"
 mkdir -p "$out"
 stage=$(mktemp -d)
-cp "$ext/common.js" "$ext/content.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
+cp "$ext/common.js" "$ext/content.js" "$ext/hook.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
 cp -r "$ext/icons" "$stage/icons"
+cp -r "$ext/fonts" "$stage/fonts"
 python3 - "$ext/manifest.chromium.json" "$stage/manifest.json" "$ver" << 'PY'
 import json, sys
 src, dst, ver = sys.argv[1:4]

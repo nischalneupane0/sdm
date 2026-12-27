@@ -24,7 +24,7 @@ function makeChrome(opts = {}) {
       get(defaults, cb) { cb(Object.assign({}, defaults, store)); },
       set(patch, cb) { Object.assign(store, patch); cb && cb(); },
     } },
-    cookies: { getAll(q, cb) { calls.cookies.push(q); cb(opts.cookies || []); } },
+    cookies: { getAll(q, cb) { calls.cookies.push(q); cb(typeof opts.cookies === 'function' ? opts.cookies(q) : (opts.cookies || [])); } },
     downloads: {
       pause(id, cb) { calls.events.push('pause'); calls.pause.push(id); cb(); },
       resume(id, cb) { calls.events.push('resume'); calls.resume.push(id); cb(); },
@@ -111,21 +111,6 @@ test('leaves blob:, data:, file: and local Service Worker decrypt downloads to t
   );
   assert.equal(calls.pause.length, 0);
   assert.equal(calls.native.length, 0);
-});
-
-test('keeps Google contribution downloads in the browser after a redirect', async () => {
-  const { V, calls } = load();
-  const finalUrl = 'https://contribution.usercontent.google.com/download';
-  assert.equal(await V.captureDownload({
-    id: 40,
-    url: 'https://example.com/archive',
-    finalUrl,
-    filename: 'archive.zip',
-    mime: 'application/zip',
-  }), false);
-  assert.equal(calls.pause.length, 0);
-  assert.equal(calls.native.length, 0);
-  assert.equal(calls.cancel.length, 0);
 });
 
 test('does nothing while capture is switched off', async () => {
@@ -466,982 +451,641 @@ test('syncExtractors and isSupportedVideoPage detect yt-dlp sites in O(1) and wi
   assert.equal(calls.native.at(-1).msg.url, 'https://www.pornhub.com/view_video.php?viewkey=abc');
 });
 
-test('ping returns and caches the app theme preference', async () => {
-  const { V, store } = load({ reply: { ok: true, version: '0.7.0', theme: 1 } });
-  const r = await V.ping();
-  assert.deepEqual(r, { ok: true, version: '0.7.0', theme: 1 });
-  assert.equal(store.theme, 1);
-
-  const dark = load({ reply: { ok: true, version: '0.7.0', theme: 2 } });
-  assert.deepEqual(await dark.V.ping(), { ok: true, version: '0.7.0', theme: 2 });
-  assert.equal(dark.store.theme, 2);
-
-  const invalid = load({ reply: { ok: true, version: '0.7.0', theme: 99 } });
-  assert.deepEqual(await invalid.V.ping(), { ok: true, version: '0.7.0' });
-  assert.equal(invalid.store.theme, undefined);
-});
-
-test('isGenericMediaLabel filters synthetic codec/stream names like media-video-hvc1', () => {
-  const { V } = load();
-  for (const name of [
-    '',
-    'master.m3u8',
-    'master.m3u8 (cdn.example.com)',
-    'index.m3u8',
-    'playlist.mpd',
-    'chunklist_b1200000.m3u8',
-    'prog_index.m3u8',
-    'videoplayback',
-    'media-video-hvc1',
-    'media-video-hvc1.mp4',
-    'media-video-avc1',
-    'media-video-vp09.webm',
-    'media-audio-mp4a.m4a',
-    'video-hvc1.mp4',
-    'audio-mp4a.m4a',
-    '0123456789abcdef0123',
-    'o0UEkCIWIp0RwRhFDidDfGGGweAFQneABIbsEe',
-    'TmMsfymeDxS_R8ZHGhoXZFLkMg1yk7zzQaRRibJzE4uboysbMjmVwBadmhuCNmXIMcdCo47NAp5srRYpb',
-  ]) {
-    assert.equal(V.isGenericMediaLabel(name), true, `expected generic: ${name}`);
-  }
-  for (const name of [
-    'my-vacation-video.mp4',
-    'Cool TikTok Edit',
-    'media-interview-2026.mp4',
-    'video-tutorial-rust.mp4',
-    'RustTutorial2026',
-  ]) {
-    assert.equal(V.isGenericMediaLabel(name), false, `expected real title: ${name}`);
-  }
-});
-
-test('isSupportedVideoPage matches Facebook share/video and Instagram stories', () => {
-  const { V } = load();
-  assert.equal(V.isSupportedVideoPage('https://www.facebook.com/share/v/abc123/'), true);
-  assert.equal(V.isSupportedVideoPage('https://www.facebook.com/share/r/xyz789/'), true);
-  assert.equal(V.isSupportedVideoPage('https://www.facebook.com/video/123456'), true);
-  assert.equal(V.isSupportedVideoPage('https://www.instagram.com/stories/user/123/'), true);
-  assert.equal(V.isSupportedVideoPage('https://www.facebook.com/'), false);
-});
-
-test('detected webpage media enables 1-click SDM dialog and forwards page title', async () => {
-  const { V, calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const webListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, msg, cb) => {
-      if (msg.type === 'sdm-get-page-video') {
-        cb({ url: '', title: 'My Real Video Title' });
-      }
-    },
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  webListeners[0]({
-    tabId: 42,
-    statusCode: 200,
-    type: 'media',
-    url: 'https://v16.tiktokcdn.com/obj/media-video-hvc1.mp4',
-    initiator: 'https://www.tiktok.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '5000000' },
-    ],
-  });
-
-  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
-  assert.deepEqual(actionState.titles.at(-1), { tabId: 42, title: 'Open in SDM' });
-
-  actionState.clicked[0]({ id: 42, url: 'https://www.tiktok.com/', title: 'TikTok - Make Your Day', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.type, 'add');
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://v16.tiktokcdn.com/obj/media-video-hvc1.mp4');
-  assert.equal(last.headers['X-SDM-Page-Title'], 'My Real Video Title');
-  assert.equal(last.headers.Referer, 'https://www.tiktok.com');
-  assert.equal(V.isGenericMediaLabel('media-video-hvc1.mp4'), true);
-});
-
-test('cleanPageTitle strips unread badges and rejects bare site names', () => {
-  const { V } = load();
-  assert.equal(V.cleanPageTitle('(20+) Facebook'), '');
-  assert.equal(V.cleanPageTitle('Facebook'), '');
-  assert.equal(V.cleanPageTitle('TikTok - Make Your Day'), '');
-  assert.equal(V.cleanPageTitle('TikTok'), '');
-  assert.equal(V.cleanPageTitle('(3) Amazing Reel | Facebook'), 'Amazing Reel');
-  assert.equal(V.cleanPageTitle('Funny Cat Video - TikTok'), 'Funny Cat Video');
-  assert.equal(V.cleanPageTitle('Dhruv Rathee explaining AI'), 'Dhruv Rathee explaining AI');
-  assert.equal(V.cleanPageTitle('Vrushakarma — HDPlay4u', 'https://hdplay4u.net/watch/tt28666886'), 'Vrushakarma');
-  assert.equal(V.cleanPageTitle('Some Movie | MyStreamSite', 'https://mystreamsite.io/watch/1'), 'Some Movie');
-});
-
-test('sdm-record-stream detects disguised HLS/DASH manifests and prefers master playlists', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const msgListeners = [];
-  chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'Vrushakarma — HDPlay4u' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  // Sub-playlist arrives first, then master playlist disguised as .txt
-  msgListeners[0]({
-    type: 'sdm-record-stream',
-    url: 'https://cdn.example.net/stream/720p.txt',
-    kind: 'HLS',
-    isMaster: false,
-    initiator: 'https://hdplay4u.net/watch/tt28666886',
-  }, { tab: { id: 77 } }, () => {});
-
-  msgListeners[0]({
-    type: 'sdm-record-stream',
-    url: 'https://cdn.example.net/stream/master.txt',
-    kind: 'HLS',
-    isMaster: true,
-    initiator: 'https://hdplay4u.net/watch/tt28666886',
-  }, { tab: { id: 77 } }, () => {});
-
-  assert.deepEqual(actionState.popups.at(-1), { tabId: 77, popup: '' });
-  actionState.clicked[0]({ id: 77, url: 'https://hdplay4u.net/watch/tt28666886', title: 'Vrushakarma — HDPlay4u', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://cdn.example.net/stream/master.txt');
-  assert.equal(last.headers['X-SDM-Page-Title'], 'Vrushakarma');
-});
-
-test('Facebook Story prefers video stream over audio-only track', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const webListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'Friend Story' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  webListeners[0]({
-    tabId: 88,
-    statusCode: 200,
-    type: 'media',
-    url: 'https://video.fbcdn.net/v/audio-only.m4a',
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'audio/mp4' },
-      { name: 'Content-Length', value: '9000000' },
-    ],
-  });
-  webListeners[0]({
-    tabId: 88,
-    statusCode: 200,
-    type: 'media',
-    url: 'https://video.fbcdn.net/v/story-video.mp4',
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '2000000' },
-    ],
-  });
-
-  actionState.clicked[0]({ id: 88, url: 'https://www.facebook.com/stories/12345/67890/', title: '(20+) Facebook', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://video.fbcdn.net/v/story-video.mp4');
-  assert.equal(last.headers['X-SDM-Page-Title'], 'Friend Story');
-});
-
-test('Facebook Story strips bytestart/byteend and filters efg audio tracks', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const webListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'My FB Story' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  const audioEfg = Buffer.from('{"vencode_tag":"dash_ln_heaac_vbr3_audio","video_id":1209064668312085}').toString('base64');
-  const videoEfg = Buffer.from('{"vencode_tag":"dash_r2eve_h264_720p","video_id":1209064668312085}').toString('base64');
-
-  // Small DASH range chunks (< 150 KB) with bytestart/byteend
-  webListeners[0]({
-    tabId: 89,
-    statusCode: 206,
-    type: 'xmlhttprequest',
-    url: `https://video-sin6-1.xx.fbcdn.net/v/t42/audio.mp4?efg=${encodeURIComponent(audioEfg)}&bytestart=0&byteend=90000`,
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '90001' },
-    ],
-  });
-  webListeners[0]({
-    tabId: 89,
-    statusCode: 206,
-    type: 'xmlhttprequest',
-    url: `https://video-sin6-1.xx.fbcdn.net/v/t42/video.mp4?efg=${encodeURIComponent(videoEfg)}&bytestart=0&byteend=65535`,
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '65536' },
-    ],
-  });
-
-  actionState.clicked[0]({ id: 89, url: 'https://www.facebook.com/stories/123/456/', title: '(20+) Facebook', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, `https://video-sin6-1.xx.fbcdn.net/v/t42/video.mp4?efg=${encodeURIComponent(videoEfg)}`);
-  assert.equal(last.headers['X-SDM-Page-Title'], 'My FB Story');
-});
-
-test('getBestMedia picks earlier tiny master HLS playlist over larger later level sub-playlist', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const webListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'Avengers: Doomsday' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  webListeners[0]({
-    tabId: 91,
-    statusCode: 200,
-    type: 'xmlhttprequest',
-    url: 'https://zephyrin.fyi/range/master-token.m3u8',
-    initiator: 'https://hdplay4u.net',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'application/vnd.apple.mpegurl' },
-      { name: 'Content-Length', value: '1800' },
-    ],
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  webListeners[0]({
-    tabId: 91,
-    statusCode: 200,
-    type: 'xmlhttprequest',
-    url: 'https://zephyrin.fyi/range/level-1080p-token.m3u8',
-    initiator: 'https://hdplay4u.net',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'application/vnd.apple.mpegurl' },
-      { name: 'Content-Length', value: '240000' },
-    ],
-  });
-
-  actionState.clicked[0]({ id: 91, url: 'https://hdplay4u.net/watch/tt21357150', title: 'Avengers: Doomsday — HDPlay4u', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://zephyrin.fyi/range/master-token.m3u8');
-});
-
-test('sendNative retries once transparently when a reused port disconnects asynchronously', async () => {
-  const { V, chrome } = load();
-  const ports = [];
-  chrome.runtime.connectNative = (host) => {
-    const msgListeners = [];
-    const discListeners = [];
-    const idx = ports.length;
-    let firstPost = true;
-    const p = {
-      host,
-      posted: [],
-      onMessage: { addListener: (fn) => msgListeners.push(fn) },
-      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
-      postMessage(m) {
-        p.posted.push(m);
-        if (idx === 0 && !firstPost) {
-          // Simulate stale reused port dying asynchronously after postMessage.
-          setImmediate(() => {
-            chrome.runtime.lastError = { message: 'Native host has exited.' };
-            discListeners.forEach((fn) => fn());
-            chrome.runtime.lastError = null;
-          });
-          return;
-        }
-        firstPost = false;
-        setImmediate(() => msgListeners.forEach((fn) => fn({ ok: true, version: '3.1.0' })));
-      },
-      disconnect() {},
-    };
-    ports.push(p);
-    return p;
-  };
-
-  assert.equal((await V.ping()).ok, true);
-  assert.equal(ports.length, 1);
-
-  // Second call reuses port 0 which dies asynchronously -> must auto-retry on port 1 and succeed on 1st click!
-  assert.equal((await V.openInSdm('https://www.youtube.com/watch?v=abc12345678')).valueOf(), true);
-  assert.equal(ports.length, 2);
-  assert.equal(ports[1].posted.length, 1);
-  V.disconnectNative();
-});
-
-test('Facebook Story prefers progressive HD MP4 from GraphQL over partial DASH range chunk', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  const webListeners = [];
-  const msgListeners = [];
-  chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'Friend Story' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  webListeners[0]({
-    tabId: 95,
-    statusCode: 206,
-    type: 'xmlhttprequest',
-    url: 'https://video-sin6-1.xx.fbcdn.net/v/t42/dash-only.mp4?bytestart=0&byteend=300000',
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '300001' },
-    ],
-  });
-  msgListeners[0]({
-    type: 'sdm-record-stream',
-    url: 'https://video-sin6-1.xx.fbcdn.net/v/t42/story-hd-progressive.mp4',
-    kind: 'MP4',
-    isMaster: false,
-    isProgressive: true,
-    isHd: true,
-    initiator: 'https://www.facebook.com/stories/111/222/',
-  }, { tab: { id: 95 } }, () => {});
-
-  actionState.clicked[0]({ id: 95, url: 'https://www.facebook.com/stories/111/222/', title: '(20+) Facebook', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://video-sin6-1.xx.fbcdn.net/v/t42/story-hd-progressive.mp4');
-});
-
-test('syncExtractors deduplicates concurrent calls and captureLink forwards cleaned pageTitle', async () => {
-  const { V, calls } = load({
-    reply: { ok: true, stamp: 's1', domains: ['vimeo.com'], names: ['customvid'] },
-  });
-  const [a, b, c] = await Promise.all([V.syncExtractors(), V.syncExtractors(), V.syncExtractors()]);
-  assert.equal(a, true);
-  assert.equal(b, true);
-  assert.equal(c, true);
-  assert.equal(calls.native.filter((x) => x.msg.type === 'extractors').length, 1);
-  assert.equal(V.isExtractorsStale(), false);
-
-  assert.equal(
-    await V.captureLink('https://cdn.example.com/v.m3u8', 'https://example.com/watch/1', {
-      openDialog: true,
-      pageTitle: '(3) Great Video - YouTube',
-    }),
-    true
-  );
-  const addMsg = calls.native.at(-1).msg;
-  assert.equal(addMsg.open_dialog, true);
-  assert.equal(addMsg.headers['X-SDM-Page-Title'], 'Great Video');
-});
-
-test('service worker wake does not spam extractors ahead of a click or clobber 1-click popup on empty tabUrls', async () => {
-  const { calls, chrome } = load({
-    storage: {
-      extractors: {
-        stamp: 'cached-1',
-        syncedAt: Date.now() - 10 * 60 * 60 * 1000, // stale (>6h)
-        domains: [],
-        names: ['cachedvideosite'],
-      },
-    },
+test('captures embedded HLS/video streams from arbitrary sites via webRequest and frame title hints', async () => {
+  const { V, calls, chrome } = load({
+    cookies: [{ name: 'cf_clearance', value: 'ok123' }],
     reply: { ok: true },
   });
+  assert.equal(V.isStreamManifestUrl('https://cdn.justfingram.com/hls/123/master.m3u8?x=1'), true);
+  assert.equal(V.isStreamManifestUrl('https://cdn.example.com/movie.mp4'), false);
+  assert.equal(V.isVideoStreamUrl('https://segments.justfingram.com/hls/123/seg_0000.ts'), false);
+  assert.equal(V.isVideoStreamUrl('https://rr1---sn.googlevideo.com/videoplayback?mime=video/mp4'), false);
+  assert.equal(V.cleanTitleHint('Redirecting...'), '');
+  assert.equal(V.cleanTitleHint('  Bigg Boss 20  17th December 2026  '), 'Bigg Boss 20 17th December 2026');
+
+  const best = V.pickBestMedia([
+    V.classifyMediaCandidate({ url: 'https://cdn.example.com/teaser.mp4', contentLength: 200000, ts: 1 }),
+    V.classifyMediaCandidate({ url: 'https://cdn.justfingram.com/hls/123/master.m3u8', frameId: 5, referer: 'https://justfingram.com/', ts: 2 }),
+    V.classifyMediaCandidate({ url: 'https://cdn.justfingram.com/hls/123/level0.m3u8', frameId: 5, referer: 'https://justfingram.com/', ts: 3 }),
+  ]);
+  assert.equal(best.url, 'https://cdn.justfingram.com/hls/123/master.m3u8');
+
   const actionState = { popups: [], titles: [], clicked: [] };
-  const removedListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
+  const listeners = { message: [], beforeReq: [], sendHdrs: [], recvHdrs: [], updated: [] };
+  chrome.runtime.onMessage = { addListener: (fn) => listeners.message.push(fn) };
   chrome.runtime.onInstalled = { addListener: () => {} };
   chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
   chrome.downloads.onCreated = { addListener: () => {} };
   chrome.downloads.onDeterminingFilename = { addListener: () => {} };
   chrome.tabs = {
-    onRemoved: { addListener: (fn) => removedListeners.push(fn) },
-    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: (fn) => listeners.updated.push(fn) },
     onActivated: { addListener: () => {} },
-    query: (_q, cb) => cb([{ id: 7, url: 'https://www.cachedvideosite.com/watch/123' }]),
-    get: (id, cb) => cb({ id, url: 'https://www.cachedvideosite.com/watch/123' }),
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', title: 'Cached Video' }),
   };
   chrome.action = {
     setPopup: (o) => actionState.popups.push(o),
     setTitle: (o) => actionState.titles.push(o),
     onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+  };
+  chrome.webRequest = {
+    onBeforeRequest: { addListener: (fn, filter) => listeners.beforeReq.push({ fn, types: filter.types }) },
+    onBeforeSendHeaders: { addListener: (fn) => listeners.sendHdrs.push(fn) },
+    onHeadersReceived: { addListener: (fn) => listeners.recvHdrs.push(fn) },
   };
 
   delete require.cache[require.resolve('../background.js')];
   require('../background.js');
   await new Promise((r) => setTimeout(r, 20));
 
-  // No immediate native `extractors` message fired on wake (deferred so clicks go first).
-  assert.equal(calls.native.filter((x) => x.msg.type === 'extractors').length, 0);
-  // Cached dynamic extractor from storage.local immediately enabled 1-click popup: ''.
-  assert.deepEqual(actionState.popups.at(-1), { tabId: 7, popup: '' });
+  const mainBefore = listeners.beforeReq.find((l) => l.types.includes('main_frame')).fn;
+  const subBefore = listeners.beforeReq.find((l) => l.types.includes('xmlhttprequest')).fn;
 
-  // Clicking on the cached dynamic extractor site immediately sends open_dialog: true.
-  actionState.clicked[0]({ id: 7, url: 'https://www.cachedvideosite.com/watch/123', title: 'Cached Video', incognito: false });
+  // 1. User opens cloaked host mediagraming.com -> initially popup.html.
+  mainBefore({ tabId: 42, url: 'https://mediagraming.com/article/' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+
+  // 2. Iframe frameId=7 reports its real title, then loads master.m3u8 with Referer.
+  listeners.message[0](
+    { type: 'sdm-frame-media', title: 'Bigg Boss 20 17th December 2026', frameUrl: 'https://justfingram.com/play.php?id=abc', mediaUrls: [] },
+    { tab: { id: 42 }, frameId: 7 },
+    () => {},
+  );
+  subBefore({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    initiator: 'https://justfingram.com',
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 42, title: 'Open in SDM' });
+
+  listeners.sendHdrs[0]({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    requestHeaders: [{ name: 'Referer', value: 'https://justfingram.com/' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    statusCode: 200,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+  });
+
+  // 3. Clicking the extension captures master.m3u8 with frame Referer and episode title.
+  actionState.clicked[0]({ id: 42, url: 'https://mediagraming.com/article/', title: 'PE Article', incognito: false });
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(calls.native.length, 1);
-  assert.equal(calls.native[0].msg.type, 'add');
-  assert.equal(calls.native[0].msg.open_dialog, true);
-});
+  const msg = calls.native.at(-1).msg;
+  assert.equal(msg.url, 'https://cdn.justfingram.com/hls/1902889f/master.m3u8');
+  assert.equal(msg.open_dialog, true);
+  assert.equal(msg.media, true);
+  assert.equal(msg.filename, 'Bigg Boss 20 17th December 2026');
+  assert.equal(msg.headers.Referer, 'https://justfingram.com/');
+  assert.equal(msg.headers.Cookie, 'cf_clearance=ok123');
 
-test('embedded video tab does not downgrade to popup.html while sessionMediaReady is loading', async () => {
-  const { chrome } = load({ reply: { ok: true } });
-  const actionState = { popups: [], titles: [], clicked: [] };
-  let finishSessionGet = null;
-  chrome.storage.session = {
-    get(_keys, cb) {
-      finishSessionGet = () => cb({
-        sdm_media_55: [{
-          url: 'https://elysianora.top/range/stream-token',
-          kind: 'HLS',
-          isStream: true,
-          isMaster: true,
-          initiator: 'https://hdplay4u.net/watch/tt123',
-          at: Date.now(),
-        }],
-      });
+  // 4. Extensionless video response detected purely via Content-Type: video/mp4 also captures cleanly.
+  mainBefore({ tabId: 42, url: 'https://example.com/blog-post' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+  subBefore({ requestId: 'r-2', tabId: 42, frameId: 0, url: 'https://cdn.example.com/stream?id=99' });
+  listeners.sendHdrs[0]({
+    requestId: 'r-2',
+    tabId: 42,
+    frameId: 0,
+    url: 'https://cdn.example.com/stream?id=99',
+    requestHeaders: [{ name: 'Referer', value: 'https://example.com/blog-post' }, { name: 'Origin', value: 'https://example.com' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-2',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.com/stream?id=99',
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '50000000' }],
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  actionState.clicked[0]({ id: 42, url: 'https://example.com/blog-post', title: 'My Video Title', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const msg2 = calls.native.at(-1).msg;
+  assert.equal(msg2.url, 'https://cdn.example.com/stream?id=99');
+  assert.equal(msg2.media, true);
+  assert.equal(msg2.filename, 'My Video Title');
+  assert.equal(msg2.headers.Referer, 'https://example.com/blog-post');
+  assert.equal(msg2.headers.Origin, 'https://example.com');
+
+  // 5. Disguised .html / text/html HLS master manifest reported via hook.js preserves Referer & stays sticky.
+  mainBefore({ tabId: 42, url: 'https://embed.example.net/watch/tt999' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+  subBefore({ requestId: 'r-m', tabId: 42, frameId: 0, url: 'https://cdn.example.net/range/abc123.html' });
+  listeners.sendHdrs[0]({
+    requestId: 'r-m',
+    tabId: 42,
+    frameId: 0,
+    url: 'https://cdn.example.net/range/abc123.html',
+    requestHeaders: [{ name: 'Referer', value: 'https://embed.example.net/' }, { name: 'Origin', value: 'https://embed.example.net' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-m',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/range/abc123.html',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+
+  listeners.message[0](
+    { type: 'sdm-detected-manifest', url: 'https://cdn.example.net/range/abc123.html', kind: 'hls', isMaster: true },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 42, title: 'Open in SDM' });
+
+  // External subtitles discovered via DOM <track>, webRequest Content-Type, or hook.js attach cleanly,
+  // while sprite/thumbnail VTTs (#xywh= or thumbnails.vtt) are ignored or evicted.
+  listeners.recvHdrs[0]({
+    requestId: 'r-sub-sprite',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/vtt/sprites_01.vtt',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/vtt' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-sub-thumb',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/vtt/thumbnails.vtt',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/vtt' }],
+  });
+  listeners.message[0](
+    { type: 'sdm-detected-subtitle', url: 'https://cdn.example.net/vtt/sprites_01.vtt', ignore: true },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.message[0](
+    {
+      type: 'sdm-frame-media',
+      title: 'Sample Movie — Watch',
+      frameUrl: 'https://embed.example.net/watch/tt999',
+      mediaUrls: [],
+      subtitles: [{ url: 'https://cdn.example.net/sub/english.vtt', lang: 'en', name: 'English', ext: 'vtt' }],
     },
-    set(_obj, cb) { cb && cb(); },
-    remove(_k, cb) { cb && cb(); },
-  };
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    query: (_q, cb) => cb([{ id: 55, url: 'https://hdplay4u.net/watch/tt123' }]),
-    get: (id, cb) => cb({ id, url: 'https://hdplay4u.net/watch/tt123' }),
-  };
-  chrome.action = {
-    setPopup: (o) => actionState.popups.push(o),
-    setTitle: (o) => actionState.titles.push(o),
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.message[0](
+    { type: 'sdm-detected-subtitle', url: 'https://cdn.example.net/sub/spanish_es.txt', ext: 'srt' },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
 
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setTimeout(r, 15));
+  // Child playlist and subsequent text/html header callbacks must not replace or evict the verified master.
+  listeners.message[0](
+    { type: 'sdm-detected-manifest', url: 'https://cdn.example.net/range/v720.js', kind: 'hls', isMaster: false },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.recvHdrs[0]({
+    requestId: 'r-m2',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/range/abc123.html',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+  });
 
-  // Must NOT have downgraded tab 55 to popup.html before session storage finished restoring.
-  assert.equal(actionState.popups.some((p) => p.tabId === 55 && p.popup === 'popup.html'), false);
+  actionState.clicked[0]({ id: 42, url: 'https://embed.example.net/watch/tt999', title: 'Sample Movie — Watch', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const msg3 = calls.native.at(-1).msg;
+  assert.equal(msg3.url, 'https://cdn.example.net/range/abc123.html');
+  assert.equal(msg3.media, true);
+  assert.equal(msg3.filename, 'Sample Movie — Watch');
+  assert.equal(msg3.headers.Referer, 'https://embed.example.net/');
+  assert.equal(msg3.headers.Origin, 'https://embed.example.net');
+  assert.deepEqual(msg3.subtitles, [
+    { url: 'https://cdn.example.net/sub/english.vtt', lang: 'en', name: 'English', ext: 'vtt' },
+    { url: 'https://cdn.example.net/sub/spanish_es.txt', lang: 'es', name: 'ES', ext: 'srt' },
+  ]);
 
-  finishSessionGet();
-  await new Promise((r) => setTimeout(r, 15));
-  assert.deepEqual(actionState.popups.at(-1), { tabId: 55, popup: '' });
+  assert.equal(SdmCommon.classifySubtitleCandidate({ url: 'https://cdn.example.com/thumbs/thumbnails.vtt' }), null);
+  assert.deepEqual(
+    (() => {
+      const s = SdmCommon.classifySubtitleCandidate({ url: 'https://cdn.example.com/sub/cc_english.vtt', contentType: 'text/vtt; charset=utf-8' });
+      return s && { lang: s.lang, ext: s.ext };
+    })(),
+    { lang: 'en', ext: 'vtt' },
+  );
 });
 
-test('Facebook feed/stories badge shows 1 instead of 25 preloaded DASH/audio streams', async () => {
+test('hook.js observes disguised HLS and DASH responses via XHR and fetch without duplicates', async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  const prevCustomEvent = global.CustomEvent;
+  const events = [];
+
+  class MockXHR {
+    constructor() {
+      this._listeners = [];
+      this.status = 200;
+      this.responseType = '';
+      this.responseURL = '';
+      this.responseText = '';
+      this.response = null;
+    }
+    addEventListener(type, fn) {
+      if (type === 'load') this._listeners.push(fn);
+    }
+    send() {
+      for (const fn of this._listeners) fn.call(this);
+    }
+  }
+
+  let nextFetchRes = null;
+  const mockWindow = {
+    XMLHttpRequest: MockXHR,
+    fetch: async () => nextFetchRes,
+  };
+  global.window = mockWindow;
+  global.CustomEvent = class CustomEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init && init.detail;
+    }
+  };
+  global.document = {
+    dispatchEvent(ev) {
+      events.push({ type: ev.type, detail: JSON.parse(ev.detail) });
+    },
+  };
+
+  try {
+    delete require.cache[require.resolve('../hook.js')];
+    require('../hook.js');
+
+    // 1. Disguised .html HLS master over XHR text + duplicate suppression.
+    for (let i = 0; i < 2; i++) {
+      const xhr = new MockXHR();
+      xhr.responseURL = 'https://cdn.example.net/range/master.html';
+      xhr.responseText = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\nv0.js\n';
+      xhr.send();
+    }
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      type: '__sdm_manifest__',
+      detail: { url: 'https://cdn.example.net/range/master.html', kind: 'hls', isMaster: true },
+    });
+
+    // 2. XHR arraybuffer variant playlist.
+    const xhrBuf = new MockXHR();
+    xhrBuf.responseType = 'arraybuffer';
+    xhrBuf.responseURL = 'https://cdn.example.net/range/v0.js';
+    xhrBuf.response = new TextEncoder().encode('#EXTM3U\n#EXTINF:6.0,\nseg0.css\n').buffer;
+    xhrBuf.send();
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1].detail, {
+      url: 'https://cdn.example.net/range/v0.js',
+      kind: 'hls',
+      isMaster: false,
+    });
+
+    // 3. Regular HTML over XHR is ignored.
+    const xhrHtml = new MockXHR();
+    xhrHtml.responseURL = 'https://example.com/page.html';
+    xhrHtml.responseText = '<!doctype html><html><body>Hello</body></html>';
+    xhrHtml.send();
+    assert.equal(events.length, 2);
+
+    // 4. Disguised .png DASH MPD over fetch stream.
+    let dashCanceled = false;
+    const mpdChunk = new TextEncoder().encode('<?xml version="1.0"?><MPD type="static"><Period/></MPD>');
+    const makeRes = (url, chunk, onCancel) => ({
+      ok: true,
+      url,
+      headers: { get: () => String(chunk.byteLength) },
+      clone() {
+        let read = false;
+        return {
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (read) return { done: true, value: undefined };
+                  read = true;
+                  return { done: false, value: chunk };
+                },
+                async cancel() {
+                  if (onCancel) onCancel();
+                },
+              };
+            },
+          },
+        };
+      },
+    });
+    nextFetchRes = makeRes('https://cdn.example.net/dash/manifest.png', mpdChunk, () => { dashCanceled = true; });
+    await mockWindow.fetch('https://cdn.example.net/dash/manifest.png');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(dashCanceled, true);
+    assert.equal(events.length, 3);
+    assert.deepEqual(events[2].detail, {
+      url: 'https://cdn.example.net/dash/manifest.png',
+      kind: 'dash',
+      isMaster: true,
+    });
+
+    // 5. HTML over fetch cancels early and emits nothing.
+    let htmlCanceled = false;
+    nextFetchRes = makeRes('https://example.com/api.html', new TextEncoder().encode('<html><body>no</body></html>'), () => { htmlCanceled = true; });
+    await mockWindow.fetch('https://example.com/api.html');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(htmlCanceled, true);
+    assert.equal(events.length, 3);
+
+    // 6. WEBVTT and SRT subtitle capture (skipping storyboard #xywh= VTT sprites).
+    const xhrVtt = new MockXHR();
+    xhrVtt.responseURL = 'https://cdn.example.net/subs/en.vtt';
+    xhrVtt.responseText = 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n';
+    xhrVtt.send();
+    assert.equal(events.length, 4);
+    assert.deepEqual(events[3], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/en.vtt', ext: 'vtt' },
+    });
+
+    const xhrSprite = new MockXHR();
+    xhrSprite.responseURL = 'https://cdn.example.net/subs/seek.vtt';
+    xhrSprite.responseText = 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n/sprites/s0.jpg#xywh=0,0,160,90\n';
+    xhrSprite.send();
+    assert.equal(events.length, 5);
+    assert.deepEqual(events[4], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/seek.vtt', ignore: true },
+    });
+
+    const xhrSrt = new MockXHR();
+    xhrSrt.responseURL = 'https://cdn.example.net/subs/track.txt';
+    xhrSrt.responseText = '1\r\n00:00:01,000 --> 00:00:03,000\r\nLine 1\r\n';
+    xhrSrt.send();
+    assert.equal(events.length, 6);
+    assert.deepEqual(events[5], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/track.txt', ext: 'srt' },
+    });
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument;
+    global.CustomEvent = prevCustomEvent;
+  }
+});
+
+test('buildPayload does not leak referrer host-only cookies onto sibling download subdomains', async () => {
+  const { V, calls } = load({
+    cookies: (query) => {
+      if (query.url.startsWith('https://contribution.usercontent.google.com/')) {
+        return [{ name: 'SID', value: 'shared' }];
+      }
+      if (query.url.startsWith('https://gemini.google.com/')) {
+        return [
+          { name: 'SID', value: 'shared' },
+          { name: 'OSID', value: 'gemini-only' },
+          { name: '__Secure-OSID', value: 'gemini-secure' },
+          { name: 'COMPASS', value: 'gemini-compass' },
+        ];
+      }
+      return [];
+    },
+  });
+  const payload = await V.buildPayload('https://contribution.usercontent.google.com/download?id=1', {
+    referrer: 'https://gemini.google.com/',
+    filename: 'landscape_images.zip',
+    intercept: true,
+    verified: true,
+  });
+  assert.equal(payload.headers.Cookie, 'SID=shared');
+  assert.equal(payload.headers.Referer, 'https://gemini.google.com/');
+  assert.equal(calls.cookies.length, 1);
+
+  // Explicit cookieUrl (used by embedded media capture) still merges same-site cookies.
+  const mediaPayload = await V.buildPayload('https://contribution.usercontent.google.com/stream.m3u8', {
+    referrer: 'https://gemini.google.com/',
+    cookieUrl: 'https://gemini.google.com/',
+    media: true,
+  });
+  assert.equal(mediaPayload.headers.Cookie, 'SID=shared; OSID=gemini-only; __Secure-OSID=gemini-secure; COMPASS=gemini-compass');
+});
+
+test('ping returns and caches optional app theme preference', async () => {
+  const { V, store } = load({ reply: { ok: true, version: '3.1.0', theme: 1 } });
+  assert.deepEqual(await V.ping(), { ok: true, version: '3.1.0', theme: 1 });
+  assert.equal(store.theme, 1);
+
+  const dark = load({ reply: { ok: true, version: '3.1.0', theme: 2 } });
+  assert.deepEqual(await dark.V.ping(), { ok: true, version: '3.1.0', theme: 2 });
+  assert.equal(dark.store.theme, 2);
+
+  const invalid = load({ reply: { ok: true, version: '3.1.0', theme: 99 } });
+  assert.deepEqual(await invalid.V.ping(), { ok: true, version: '3.1.0' });
+  assert.equal(invalid.store.theme, undefined);
+});
+
+test('sdm-get-media returns captured media items and subtitles for the popup UI', async () => {
   const { chrome } = load({ reply: { ok: true } });
-  const badges = [];
-  const webListeners = [];
   const msgListeners = [];
   chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
   chrome.runtime.onInstalled = { addListener: () => {} };
   chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
   chrome.downloads.onCreated = { addListener: () => {} };
   chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-  };
-  chrome.action = {
-    setPopup: () => {},
-    setTitle: () => {},
-    setBadgeText: (o) => badges.push(o),
-    setBadgeBackgroundColor: () => {},
-    setBadgeTextColor: () => {},
-    onClicked: { addListener: () => {} },
-  };
+  chrome.action = { setPopup: () => {}, setBadgeText: () => {}, setTitle: () => {}, onClicked: { addListener: () => {} } };
 
   delete require.cache[require.resolve('../background.js')];
   require('../background.js');
-  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 20));
 
-  msgListeners[0]({ type: 'sdm-tab-url', url: 'https://www.facebook.com/' }, { tab: { id: 60 } }, () => {});
-  for (let i = 0; i < 25; i++) {
-    webListeners[0]({
-      tabId: 60,
-      statusCode: 200,
-      type: 'xmlhttprequest',
-      url: `https://video.fbcdn.net/v/stream_${i}.mp4`,
-      initiator: 'https://www.facebook.com',
-      responseHeaders: [
-        { name: 'Content-Type', value: 'video/mp4' },
-        { name: 'Content-Length', value: '2000000' },
-      ],
-    });
-  }
-  assert.deepEqual(badges.at(-1), { tabId: 60, text: '1' });
-
-  // Embedded HLS player with 1 master + 3 level sub-playlists also shows 1 instead of 4.
-  msgListeners[0]({ type: 'sdm-tab-url', url: 'https://hdplay4u.net/watch/tt999' }, { tab: { id: 61 } }, () => {});
-  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/master.txt', kind: 'HLS', isMaster: true }, { tab: { id: 61 } }, () => {});
-  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/1080.txt', kind: 'HLS', isMaster: false }, { tab: { id: 61 } }, () => {});
-  msgListeners[0]({ type: 'sdm-record-stream', url: 'https://elysianora.top/range/720.txt', kind: 'HLS', isMaster: false }, { tab: { id: 61 } }, () => {});
-  assert.deepEqual(badges.at(-1), { tabId: 61, text: '1' });
-});
-
-test('Facebook Story pairs matching efg.video_id audio track via X-SDM-Audio-Url header', async () => {
-  const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { clicked: [] };
-  const webListeners = [];
-  chrome.runtime.onMessage = { addListener: () => {} };
-  chrome.runtime.onInstalled = { addListener: () => {} };
-  chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
-  chrome.downloads.onCreated = { addListener: () => {} };
-  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
-  chrome.webRequest = { onHeadersReceived: { addListener: (fn) => webListeners.push(fn) } };
-  chrome.tabs = {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({ url: '', audioUrl: '', title: 'Friend Story' }),
-  };
-  chrome.action = {
-    setPopup: () => {},
-    setTitle: () => {},
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
-  };
-
-  delete require.cache[require.resolve('../background.js')];
-  require('../background.js');
-  await new Promise((r) => setImmediate(r));
-
-  const audioEfg = Buffer.from('{"vencode_tag":"dash_ln_heaac_vbr3_audio","video_id":9988776655443322}').toString('base64');
-  const videoEfg = Buffer.from('{"vencode_tag":"dash_r2eve_h264_720p","video_id":9988776655443322}').toString('base64');
-
-  webListeners[0]({
-    tabId: 96,
-    statusCode: 206,
-    type: 'xmlhttprequest',
-    url: `https://video.fbcdn.net/v/story-audio.mp4?efg=${encodeURIComponent(audioEfg)}&bytestart=0&byteend=80000`,
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '80001' },
-    ],
-  });
-  webListeners[0]({
-    tabId: 96,
-    statusCode: 206,
-    type: 'xmlhttprequest',
-    url: `https://video.fbcdn.net/v/story-video.mp4?efg=${encodeURIComponent(videoEfg)}&bytestart=0&byteend=200000`,
-    initiator: 'https://www.facebook.com',
-    responseHeaders: [
-      { name: 'Content-Type', value: 'video/mp4' },
-      { name: 'Content-Length', value: '200001' },
-    ],
-  });
-
-  actionState.clicked[0]({ id: 96, url: 'https://www.facebook.com/stories/111/222/', title: '(2) Facebook', incognito: false });
-  await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, `https://video.fbcdn.net/v/story-video.mp4?efg=${encodeURIComponent(videoEfg)}`);
-  assert.equal(
-    last.headers['X-SDM-Audio-Url'],
-    `https://video.fbcdn.net/v/story-audio.mp4?efg=${encodeURIComponent(audioEfg)}`
+  msgListeners[0](
+    {
+      type: 'sdm-detected-manifest',
+      url: 'https://cdn.example.net/hls/master.m3u8',
+      kind: 'hls',
+      isMaster: true,
+      title: 'Demo Episode',
+      frameUrl: 'https://player.example.net/embed/1',
+    },
+    { tab: { id: 99 }, frameId: 2 },
+    () => {},
   );
-  assert.equal(last.headers['X-SDM-Page-Title'], 'Friend Story');
+  msgListeners[0](
+    {
+      type: 'sdm-detected-subtitle',
+      url: 'https://cdn.example.net/subs/en.vtt',
+      ext: 'vtt',
+      lang: 'en',
+      name: 'English',
+    },
+    { tab: { id: 99 }, frameId: 2 },
+    () => {},
+  );
+
+  const resp = await new Promise((resolve) => {
+    const ret = msgListeners[0]({ type: 'sdm-get-media', tabId: 99 }, {}, resolve);
+    assert.equal(ret, true);
+  });
+  assert.equal(resp.items.length, 1);
+  assert.equal(resp.items[0].url, 'https://cdn.example.net/hls/master.m3u8');
+  assert.equal(resp.items[0].kind, 'HLS');
+  assert.equal(resp.items[0].label, 'Demo Episode');
+  assert.equal(resp.items[0].host, 'cdn.example.net');
+  assert.equal(resp.items[0].referer, 'https://player.example.net/embed/1');
+  assert.deepEqual(resp.subtitles, [{ url: 'https://cdn.example.net/subs/en.vtt', lang: 'en', name: 'English', ext: 'vtt' }]);
 });
 
-test('sniffer.js picks the exact active Facebook Story URL and thumbnail without bleeding from previous story', async () => {
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
-
-  const listeners = {};
-  const dataset = {};
-  const trayJson = JSON.stringify({
-    buckets: [
-      {
-        id: '111111111111111',
-        __typename: 'Story',
-        story: {
-          id: 'UzpfSVNDOjEwMDAwMDAwMDAwMDAwMQ==',
-          attachments: [{
-            media: {
-              id: '100000000000001',
-              preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/manish_thumb.jpg' } },
-              progressive_url: 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/manish_video.mp4',
-              quality: 'HD',
-            },
-          }],
-        },
-      },
-      {
-        id: '577155549409301',
-        __typename: 'Story',
-        story: {
-          id: 'UzpfSVNDOjExODIwODAyODE0NTU1NjY=',
-          attachments: [{
-            media: {
-              id: '1182080281455566',
-              preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/sushila_thumb.jpg' } },
-              progressive_url: 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/sushila_video.mp4',
-              quality: 'HD',
-            },
-          }],
-        },
-      },
-    ],
+test('cleanTitleHint strips matching site suffix and buildPayload forwards X-SDM-Page-Title for media', async () => {
+  const { V } = load();
+  assert.equal(V.cleanTitleHint('The Man with the Bag — HDPlay4u', 'https://hdplay4u.net/watch/tt16995302'), 'The Man with the Bag');
+  assert.equal(V.cleanTitleHint('Sample Movie — Watch', 'https://embed.example.net/watch/tt999'), 'Sample Movie — Watch');
+  const payload = await V.buildPayload('https://neopulse.vip/range/abc123.css', {
+    filename: 'The Man with the Bag',
+    media: true,
+    openDialog: true,
   });
-
-  const sandbox = {
-    URL,
-    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-    TextDecoder,
-    Uint8Array,
-    location: { href: 'https://www.facebook.com/stories/577155549409301/UzpfSVNDOjExODIwODAyODE0NTU1NjY=/', hostname: 'www.facebook.com', pathname: '/stories/577155549409301/UzpfSVNDOjExODIwODAyODE0NTU1NjY=/' },
-    document: {
-      contentType: 'text/html',
-      documentElement: { dataset },
-      querySelectorAll: () => [{ textContent: trayJson }],
-    },
-    addEventListener: (ev, fn) => { listeners[ev] = fn; },
-    postMessage: () => {},
-  };
-  sandbox.window = sandbox;
-  vm.runInNewContext(code, sandbox);
-
-  dataset.sdmFbHints = JSON.stringify(['1182080281455566', 'UzpfSVNDOjExODIwODAyODE0NTU1NjY=', '577155549409301']);
-  listeners['__sdm_query_fb_story']();
-
-  assert.equal(dataset.sdmFbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/o1/v/t2/f2/m367/sushila_video.mp4');
-  assert.equal(dataset.sdmFbThumbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/v/sushila_thumb.jpg');
+  assert.equal(payload.filename, 'The Man with the Bag');
+  assert.equal(payload.headers['X-SDM-Page-Title'], 'The Man with the Bag');
 });
 
-test('sniffer.js extracts exact TikTok video originCover thumbnail by video ID', async () => {
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
-
-  const listeners = {};
-  const dataset = {};
-  const rehydrationJson = JSON.stringify({
-    itemList: [
-      {
-        id: '7717295829635173645',
-        video: {
-          cover: 'https://p16-common-sign.tiktokcdn.com/tos-useast5/cover_png.image',
-          originCover: 'https://p16-common-sign.tiktokcdn.com/tos-useast5/origin_jpeg.image',
-        },
-      },
-    ],
-  });
-
-  const sandbox = {
-    URL,
-    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-    TextDecoder,
-    Uint8Array,
-    location: { href: 'https://www.tiktok.com/@tiktok/video/7717295829635173645', hostname: 'www.tiktok.com', pathname: '/@tiktok/video/7717295829635173645' },
-    document: {
-      contentType: 'text/html',
-      documentElement: { dataset },
-      getElementById: (id) => (id === '__UNIVERSAL_DATA_FOR_REHYDRATION__' ? { textContent: rehydrationJson } : null),
-      querySelectorAll: () => [],
-    },
-    addEventListener: (ev, fn) => { listeners[ev] = fn; },
-    postMessage: () => {},
-  };
-  sandbox.window = sandbox;
-  vm.runInNewContext(code, sandbox);
-
-  dataset.sdmTtVid = '7717295829635173645';
-  listeners['__sdm_query_tt_thumb']();
-
-  assert.equal(dataset.sdmTtThumbUrl, 'https://p16-common-sign.tiktokcdn.com/tos-useast5/origin_jpeg.image');
-});
-
-test('sniffer.js and background.js extract exact Instagram Story video, thumbnail, and paired audio without hitting Chrome cookie DB', async () => {
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
-
-  const listeners = {};
-  const dataset = {};
-  const igTrayJson = JSON.stringify({
-    reels_media: [{
-      items: [
-        {
-          pk: '4060031094357700001',
-          image_versions2: { candidates: [{ width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/prev_thumb.jpg' }] },
-          video_versions: [{ width: 720, height: 1280, url: 'https://scontent.cdninstagram.com/v/prev_story.mp4' }],
-        },
-        {
-          pk: '4060031094357705383',
-          image_versions2: { candidates: [{ width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg' }] },
-          video_versions: [
-            { width: 480, height: 854, url: 'https://scontent.cdninstagram.com/v/parbat_sd.mp4' },
-            { width: 1080, height: 1920, url: 'https://scontent.cdninstagram.com/v/parbat_hd.mp4' },
-          ],
-        },
-      ],
-    }],
-  });
-
-  const sandbox = {
-    URL,
-    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-    TextDecoder,
-    Uint8Array,
-    location: { href: 'https://www.instagram.com/stories/parbatpandey.1/4060031094357705383/', hostname: 'www.instagram.com', pathname: '/stories/parbatpandey.1/4060031094357705383/' },
-    document: {
-      contentType: 'text/html',
-      documentElement: { dataset },
-      querySelectorAll: () => [{ textContent: igTrayJson }],
-    },
-    addEventListener: (ev, fn) => { listeners[ev] = fn; },
-    postMessage: () => {},
-  };
-  sandbox.window = sandbox;
-  vm.runInNewContext(code, sandbox);
-
-  dataset.sdmIgStoryId = '4060031094357705383';
-  listeners['__sdm_query_ig_story']();
-  assert.equal(dataset.sdmIgUrl, 'https://scontent.cdninstagram.com/v/parbat_hd.mp4');
-  assert.equal(dataset.sdmIgThumbUrl, 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg');
-
-  // Verify background.js routes Instagram Stories through direct CDN media rather than raw instagram.com/stories/... URL
+test('forwards page thumbnail from frame metadata or probe fallback as X-SDM-Page-Thumbnail', async () => {
   const { calls, chrome } = load({ reply: { ok: true } });
-  const actionState = { clicked: [] };
-  chrome.runtime.onMessage = { addListener: () => {} };
+  const msgListeners = [];
+  const clicked = [];
+  chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
   chrome.runtime.onInstalled = { addListener: () => {} };
   chrome.runtime.onStartup = { addListener: () => {} };
-  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: () => {} } };
   chrome.downloads.onCreated = { addListener: () => {} };
   chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.action = {
+    setPopup: () => {},
+    setBadgeText: () => {},
+    setTitle: () => {},
+    onClicked: { addListener: (fn) => clicked.push(fn) },
+  };
   chrome.tabs = {
     onRemoved: { addListener: () => {} },
     onUpdated: { addListener: () => {} },
     onActivated: { addListener: () => {} },
-    sendMessage: (_tabId, _msg, cb) => cb({
-      url: dataset.sdmIgUrl,
-      audioUrl: '',
-      title: 'parbatpandey.1 Story',
-      thumbnail: dataset.sdmIgThumbUrl,
-    }),
-  };
-  chrome.action = {
-    setPopup: () => {},
-    setTitle: () => {},
-    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+    sendMessage: (_tabId, msg, _opts, cb) => {
+      if (msg && msg.type === 'sdm-probe-frame') {
+        cb({ thumbnail: 'https://image.tmdb.org/t/p/w780/probed-poster.jpg' });
+      }
+    },
   };
 
   delete require.cache[require.resolve('../background.js')];
   require('../background.js');
-  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 20));
 
-  actionState.clicked[0]({
-    id: 99,
-    url: 'https://www.instagram.com/stories/parbatpandey.1/4060031094357705383/',
-    title: 'Stories • Instagram',
+  // 1) Top frame supplies thumbnail, iframe supplies manifest -> top frame thumbnail is forwarded.
+  msgListeners[0](
+    {
+      type: 'sdm-frame-media',
+      title: 'The Man with the Bag — HDPlay4u',
+      thumbnail: 'https://image.tmdb.org/t/p/w780/man-with-the-bag.jpg',
+      frameUrl: 'https://hdplay4u.net/watch/tt16995302',
+      mediaUrls: [],
+    },
+    { tab: { id: 101 }, frameId: 0 },
+    () => {},
+  );
+  msgListeners[0](
+    {
+      type: 'sdm-detected-manifest',
+      url: 'https://neopulse.vip/range/abc123.css',
+      kind: 'hls',
+      isMaster: true,
+      frameUrl: 'https://player.example.net/embed',
+    },
+    { tab: { id: 101 }, frameId: 4 },
+    () => {},
+  );
+  clicked[0]({ id: 101, url: 'https://hdplay4u.net/watch/tt16995302', title: 'The Man with the Bag — HDPlay4u', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const m1 = calls.native.at(-1).msg;
+  assert.equal(m1.filename, 'The Man with the Bag');
+  assert.equal(m1.headers['X-SDM-Page-Title'], 'The Man with the Bag');
+  assert.equal(m1.headers['X-SDM-Page-Thumbnail'], 'https://image.tmdb.org/t/p/w780/man-with-the-bag.jpg');
+
+  // 2) No cached thumbnail -> falls back to probing frame via sdm-probe-frame.
+  msgListeners[0](
+    {
+      type: 'sdm-detected-manifest',
+      url: 'https://neopulse.vip/range/def456.css',
+      kind: 'hls',
+      isMaster: true,
+      frameUrl: 'https://hdplay4u.net/watch/tt999',
+    },
+    { tab: { id: 102 }, frameId: 0 },
+    () => {},
+  );
+  clicked[0]({ id: 102, url: 'https://hdplay4u.net/watch/tt999', title: 'Other Movie — HDPlay4u', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const m2 = calls.native.at(-1).msg;
+  assert.equal(m2.headers['X-SDM-Page-Thumbnail'], 'https://image.tmdb.org/t/p/w780/probed-poster.jpg');
+});
+
+test('rejects bare-domain and embed-host iframe titles and falls back to top tab title', async () => {
+  const { V, calls, chrome } = load({ reply: { ok: true } });
+  assert.equal(V.cleanTitleHint('strm.cx', 'https://strm.cx/embed/123'), '');
+  assert.equal(V.cleanTitleHint('MegaCloud', 'https://embed.megacloud.tv/e/1'), '');
+  assert.equal(V.cleanTitleHint('MegaCloud - Video Player', 'https://embed.megacloud.tv/e/1'), '');
+  assert.equal(V.cleanTitleHint('Naruto Shippuden Episode 99 | Miruro.to', 'https://miruro.to/watch/1'), 'Naruto Shippuden Episode 99');
+
+  const msgListeners = [];
+  const clicked = [];
+  chrome.runtime.onMessage = { addListener: (fn) => msgListeners.push(fn) };
+  chrome.runtime.onInstalled = { addListener: () => {} };
+  chrome.runtime.onStartup = { addListener: () => {} };
+  chrome.downloads.onCreated = { addListener: () => {} };
+  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.action = {
+    setPopup: () => {},
+    setBadgeText: () => {},
+    setTitle: () => {},
+    onClicked: { addListener: (fn) => clicked.push(fn) },
+  };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onActivated: { addListener: () => {} },
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setTimeout(r, 20));
+
+  msgListeners[0](
+    {
+      type: 'sdm-detected-manifest',
+      url: 'https://harborbloom.roseslatesparrow.top/m/AXi9oKSoOrIV',
+      kind: 'hls',
+      isMaster: true,
+      title: 'strm.cx',
+      frameUrl: 'https://strm.cx/embed/99',
+    },
+    { tab: { id: 105 }, frameId: 5 },
+    () => {},
+  );
+  clicked[0]({
+    id: 105,
+    url: 'https://miruro.to/watch/DUGBASzhpiMhAKoYon5sQMtd8DkPdk3-/naruto-shippuden?ep=99&audio=sub',
+    title: 'Naruto Shippuden Episode 99 | Miruro',
     incognito: false,
   });
   await new Promise((r) => setTimeout(r, 30));
-
-  const last = calls.native.at(-1).msg;
-  assert.equal(last.open_dialog, true);
-  assert.equal(last.url, 'https://scontent.cdninstagram.com/v/parbat_hd.mp4');
-  assert.equal(last.headers['X-SDM-Page-Title'], 'parbatpandey.1 Story');
-  assert.equal(last.headers['X-SDM-Page-Thumbnail'], 'https://scontent.cdninstagram.com/v/parbat_thumb.jpg');
-});
-
-test('sniffer.js reads active Facebook Story <video> React Fiber videoID so previously watched videos are never returned', async () => {
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const code = fs.readFileSync(path.resolve(__dirname, '../sniffer.js'), 'utf8');
-
-  const listeners = {};
-  const dataset = {};
-  const oldEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_h264_720p', video_id: 1111111111111111 })).toString('base64');
-  const curVidEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_h264_1080p', video_id: 2222222222222222 })).toString('base64');
-  const curAudEfg = Buffer.from(JSON.stringify({ vencode_tag: 'dash_heaac_audio', video_id: 2222222222222222 })).toString('base64');
-
-  const activeVideoEl = {
-    paused: false,
-    currentTime: 2.5,
-    getBoundingClientRect: () => ({ left: 400, right: 800, top: 60, bottom: 760, width: 400, height: 700 }),
-    __reactFiber$abc: {
-      memoizedProps: {},
-      return: {
-        memoizedProps: {
-          videoID: '2222222222222222',
-          preferred_thumbnail: { image: { uri: 'https://scontent.fktm10-1.fna.fbcdn.net/v/cur_story_thumb.jpg' } },
-        },
-        return: null,
-      },
-    },
-  };
-
-  const sandbox = {
-    URL,
-    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-    TextDecoder,
-    Uint8Array,
-    innerWidth: 1280,
-    innerHeight: 800,
-    location: { href: 'https://www.facebook.com/stories/999/UzpfSVNDOjIyMg==/', hostname: 'www.facebook.com', pathname: '/stories/999/UzpfSVNDOjIyMg==/' },
-    performance: {
-      now: () => 10000,
-      getEntriesByType: () => [
-        // Current story loaded earlier when tray buffered, THEN user watched another video or vice-versa
-        { name: `https://video.fbcdn.net/v/cur_video.mp4?efg=${encodeURIComponent(curVidEfg)}&bytestart=0&byteend=90000`, startTime: 5000 },
-        { name: `https://video.fbcdn.net/v/cur_audio.mp4?efg=${encodeURIComponent(curAudEfg)}&bytestart=0&byteend=40000`, startTime: 5010 },
-        // Another video loaded AFTERWARDS (e.g. pre-buffered next story or previously watched feed chunk)
-        { name: `https://video.fbcdn.net/v/other_video.mp4?efg=${encodeURIComponent(oldEfg)}&bytestart=0&byteend=90000`, startTime: 9000 },
-      ],
-    },
-    document: {
-      contentType: 'text/html',
-      documentElement: { dataset },
-      querySelectorAll: (sel) => (sel === 'video' ? [activeVideoEl] : []),
-    },
-    addEventListener: (ev, fn) => { listeners[ev] = fn; },
-    postMessage: () => {},
-  };
-  sandbox.window = sandbox;
-  vm.runInNewContext(code, sandbox);
-
-  dataset.sdmFbHints = JSON.stringify(['UzpfSVNDOjIyMg==']);
-  listeners['__sdm_query_fb_story']();
-
-  assert.equal(dataset.sdmFbUrl, `https://video.fbcdn.net/v/cur_video.mp4?efg=${encodeURIComponent(curVidEfg)}`);
-  assert.equal(dataset.sdmFbAudioUrl, `https://video.fbcdn.net/v/cur_audio.mp4?efg=${encodeURIComponent(curAudEfg)}`);
-  assert.equal(dataset.sdmFbThumbUrl, 'https://scontent.fktm10-1.fna.fbcdn.net/v/cur_story_thumb.jpg');
+  const msg = calls.native.at(-1).msg;
+  assert.equal(msg.filename, 'Naruto Shippuden Episode 99');
+  assert.equal(msg.headers['X-SDM-Page-Title'], 'Naruto Shippuden Episode 99');
 });

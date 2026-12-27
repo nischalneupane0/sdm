@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new() }, source)
 }
 
 #[test]
@@ -77,6 +77,8 @@ fn browser_extension_and_cli_requests() {
             intercept: true,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -105,6 +107,8 @@ fn browser_extension_and_cli_requests() {
                 intercept: true,
                 verified: false,
                 open_dialog: false,
+                media: false,
+                subtitles: Vec::new(),
             },
             Some(Source::Extension),
         ),
@@ -124,6 +128,8 @@ fn browser_extension_and_cli_requests() {
             intercept: true,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -135,7 +141,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false, media: false, subtitles: Vec::new() },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -165,6 +171,8 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -203,6 +211,8 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: true,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -226,6 +236,8 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: true,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -256,6 +268,8 @@ fn browser_extension_and_cli_requests() {
                 intercept: true,
                 verified: true,
                 open_dialog: false,
+                media: false,
+                subtitles: Vec::new(),
             },
             Some(Source::Extension),
         ),

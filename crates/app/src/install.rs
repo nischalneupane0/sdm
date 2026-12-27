@@ -330,7 +330,7 @@ macro_rules! bundled {
 const COMMON_FILES: &[(&str, &[u8])] = bundled!(
     "common.js",
     "content.js",
-    "sniffer.js",
+    "hook.js",
     "background.js",
     "popup.html",
     "popup.js",

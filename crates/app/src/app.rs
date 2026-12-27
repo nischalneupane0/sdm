@@ -559,6 +559,16 @@ fn is_generic_video_title(title: &str) -> bool {
         .or_else(|| t.strip_suffix(".opus"))
         .or_else(|| t.strip_suffix(".ts"))
         .or_else(|| t.strip_suffix(".m4s"))
+        .or_else(|| t.strip_suffix(".css"))
+        .or_else(|| t.strip_suffix(".js"))
+        .or_else(|| t.strip_suffix(".html"))
+        .or_else(|| t.strip_suffix(".htm"))
+        .or_else(|| t.strip_suffix(".txt"))
+        .or_else(|| t.strip_suffix(".png"))
+        .or_else(|| t.strip_suffix(".jpg"))
+        .or_else(|| t.strip_suffix(".jpeg"))
+        .or_else(|| t.strip_suffix(".webp"))
+        .or_else(|| t.strip_suffix(".gif"))
         .unwrap_or(t)
         .trim();
     let low = raw_stem.to_ascii_lowercase();
@@ -702,6 +712,7 @@ struct VideoDialogState {
     headers: Vec<(String, String)>,
     page_title: Option<String>,
     page_thumbnail: Option<String>,
+    sub_hints: Vec<ipc::SubtitleHint>,
     force_playlist: bool,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
@@ -1174,7 +1185,7 @@ fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine:
         return ipc::Reply::err("Continue this Google download in your browser");
     }
     let pre_probed = if msg.source == Some(ipc::Source::Extension)
-        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false } = msg.req
+        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false, .. } = msg.req
     {
         let u = url.clone();
         match invoke_ui(move |c| c.needs_intercept_probe(&u), Duration::from_secs(4)) {
@@ -1753,21 +1764,23 @@ impl Ctl {
 
     fn reopen_current_video_dialog(&mut self, url: &str) {
         let trimmed = url.trim();
-        let (headers, force_playlist) = self
+        let (headers, title_hint, sub_hints, force_playlist) = self
             .video_inspect
             .as_ref()
-            .map(|s| (s.headers.clone(), s.force_playlist && s.url == trimmed))
+            .map(|s| (s.headers.clone(), s.page_title.clone(), s.sub_hints.clone(), s.force_playlist && s.url == trimmed))
             .unwrap_or_default();
-        self.open_video_dialog_target_mode(trimmed, headers, self.video_win_open, true, force_playlist, None);
+        self.open_video_dialog_target_mode(trimmed, headers, title_hint, sub_hints, self.video_win_open, true, force_playlist, None);
     }
 
     fn open_video_dialog(&mut self, url: &str) {
-        self.open_video_dialog_target(url, Vec::new(), false, false);
+        self.open_video_dialog_target(url, Vec::new(), None, Vec::new(), false, false);
     }
 
     fn load_video_playlist(&mut self) {
         let Some(state) = self.video_inspect.as_ref() else { return };
         let headers = state.headers.clone();
+        let title_hint = state.page_title.clone();
+        let sub_hints = state.sub_hints.clone();
         let source_url = state.url.clone();
         let playlist_url = state
             .inspection
@@ -1779,29 +1792,44 @@ impl Ctl {
             return;
         }
         self.playlist_source_url = Some(source_url);
-        self.open_video_dialog_target_mode(&playlist_url, headers, self.video_win_open, false, true, None);
+        self.open_video_dialog_target_mode(&playlist_url, headers, title_hint, sub_hints, self.video_win_open, false, true, None);
     }
 
     fn load_single_video(&mut self) {
         let Some(video_url) = self.playlist_source_url.clone() else { return };
-        let headers = self.video_inspect.as_ref().map(|s| s.headers.clone()).unwrap_or_default();
-        self.open_video_dialog_target_mode(&video_url, headers, self.video_win_open, false, false, None);
+        let (headers, title_hint, sub_hints) = self
+            .video_inspect
+            .as_ref()
+            .map(|s| (s.headers.clone(), s.page_title.clone(), s.sub_hints.clone()))
+            .unwrap_or_default();
+        self.open_video_dialog_target_mode(&video_url, headers, title_hint, sub_hints, self.video_win_open, false, false, None);
     }
 
-    fn open_video_dialog_target(&mut self, url: &str, headers: Vec<(String, String)>, standalone: bool, force: bool) {
-        self.open_video_dialog_target_mode(url, headers, standalone, force, false, None);
+    fn open_video_dialog_target(
+        &mut self,
+        url: &str,
+        headers: Vec<(String, String)>,
+        title_hint: Option<String>,
+        sub_hints: Vec<ipc::SubtitleHint>,
+        standalone: bool,
+        force: bool,
+    ) {
+        self.open_video_dialog_target_mode(url, headers, title_hint, sub_hints, standalone, force, false, None);
     }
 
     fn open_video_dialog_target_mode(
         &mut self,
         url: &str,
         mut headers: Vec<(String, String)>,
+        title_hint: Option<String>,
+        sub_hints: Vec<ipc::SubtitleHint>,
         standalone: bool,
         force: bool,
         force_playlist: bool,
         initial_quality: Option<i32>,
     ) {
-        let page_title = take_page_title_header(&mut headers);
+        let page_title = take_page_title_header(&mut headers)
+            .or_else(|| title_hint.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()));
         let page_thumbnail = take_page_thumbnail_header(&mut headers);
         self.bg_idle_quit.stop();
         let url = url.trim();
@@ -1849,6 +1877,7 @@ impl Ctl {
             headers: headers.clone(),
             page_title: page_title.clone(),
             page_thumbnail: page_thumbnail.clone(),
+            sub_hints,
             force_playlist: want_playlist,
             inspection: None,
             thumb: None,
@@ -2090,7 +2119,8 @@ impl Ctl {
         }
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
 
-        if !info.is_playlist && is_generic_video_title(&info.title) {
+        ytdlp::merge_subtitle_hints(&mut info.subtitles, &state.sub_hints);
+        if !info.is_playlist && (is_generic_video_title(&info.title) || ytdlp::should_apply_title_hint(&info.title, &info.url)) {
             let chosen = state
                 .page_title
                 .clone()
@@ -3038,14 +3068,14 @@ impl Ctl {
                 self.quit();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog } => {
+            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog, media: _, subtitles } => {
                 let trimmed = url.trim();
                 let is_video = ytdlp::is_video_url(trimmed);
                 if (from_extension && open_dialog) || ytdlp::is_playlist_url(trimmed) {
                     if !from_extension {
                         self.raise();
                     }
-                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), from_extension, false);
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, from_extension, false);
                     return ipc::Reply::ok();
                 }
                 // Chrome restores interrupted downloads when it starts after a
@@ -3941,7 +3971,7 @@ impl App {
                 c.borrow().upgrade().is_some_and(|rc| {
                     let mut ctl = rc.borrow_mut();
                     if ytdlp::is_playlist_url(url.trim()) {
-                        ctl.open_video_dialog_target_mode(url.trim(), Vec::new(), false, false, true, Some(quality));
+                        ctl.open_video_dialog_target_mode(url.trim(), Vec::new(), None, Vec::new(), false, false, true, Some(quality));
                         return true;
                     }
                     ctl.add_with_quality(&url, None, None, Some(quality), Vec::new(), None) != Added::Invalid

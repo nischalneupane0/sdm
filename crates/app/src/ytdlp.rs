@@ -483,6 +483,121 @@ fn matches_extractor_index(idx: &ExtractorIndex, host: &str, path: &str, has_que
     false
 }
 
+/// Whether an extracted title is generic or just the raw URL filename/stem,
+/// meaning the browser's page/frame title hint should replace it.
+pub fn should_apply_title_hint(extracted_title: &str, url: &str) -> bool {
+    let trimmed = extracted_title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "master" | "index" | "playlist" | "chunklist" | "manifest" | "video" | "stream" | "media"
+    ) {
+        return true;
+    }
+    let url_name = engine::name_from_url(url);
+    let url_stem = url_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&url_name);
+    !url_name.is_empty()
+        && (trimmed.eq_ignore_ascii_case(&url_name) || (!url_stem.is_empty() && trimmed.eq_ignore_ascii_case(url_stem)))
+}
+
+/// Merges browser-discovered subtitle hints into `subs`, avoiding duplicate
+/// URLs or duplicate tracks when `yt-dlp` already extracted the same language.
+pub fn merge_subtitle_hints(subs: &mut Vec<VideoSubtitleEntry>, hints: &[crate::ipc::SubtitleHint]) {
+    if hints.is_empty() {
+        return;
+    }
+    for hint in hints {
+        let url = hint.url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        if subs.iter().any(|s| {
+            s.srt_url.as_deref() == Some(url) || s.vtt_url.as_deref() == Some(url)
+        }) {
+            continue;
+        }
+        let path_only = url.split(['?', '#']).next().unwrap_or(url);
+        let ext = hint
+            .ext
+            .as_deref()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| e == "srt" || e == "vtt")
+            .unwrap_or_else(|| {
+                if path_only.to_ascii_lowercase().ends_with(".srt") {
+                    "srt".to_string()
+                } else {
+                    "vtt".to_string()
+                }
+            });
+        let lang = hint
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or("und")
+            .to_string();
+        let name = hint
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if lang.eq_ignore_ascii_case("und") {
+                    format!("External ({})", ext.to_ascii_uppercase())
+                } else {
+                    lang.clone()
+                }
+            });
+
+        if !lang.eq_ignore_ascii_case("und") {
+            if let Some(existing) = subs.iter_mut().find(|s| {
+                s.lang.eq_ignore_ascii_case(&lang) || s.name.eq_ignore_ascii_case(&name)
+            }) {
+                let slot = if ext == "srt" { &mut existing.srt_url } else { &mut existing.vtt_url };
+                if slot.is_none() {
+                    *slot = Some(url.to_string());
+                    existing.exts = match (existing.srt_url.is_some(), existing.vtt_url.is_some()) {
+                        (true, true) => "SRT / VTT",
+                        (true, false) => "SRT",
+                        (false, true) => "VTT",
+                        (false, false) => "",
+                    }
+                    .to_string();
+                    continue;
+                }
+            }
+        }
+
+        let (srt_url, vtt_url, exts) = if ext == "srt" {
+            (Some(url.to_string()), None, "SRT".to_string())
+        } else {
+            (None, Some(url.to_string()), "VTT".to_string())
+        };
+        subs.push(VideoSubtitleEntry { lang, name, exts, srt_url, vtt_url });
+    }
+
+    subs.sort_by(|a, b| {
+        let rank = |l: &str| {
+            if l.eq_ignore_ascii_case("en") || l.eq_ignore_ascii_case("eng") {
+                0
+            } else if is_english_lang(l) {
+                1
+            } else {
+                2
+            }
+        };
+        (rank(&a.lang), a.name.to_ascii_lowercase(), a.lang.clone()).cmp(&(
+            rank(&b.lang),
+            b.name.to_ascii_lowercase(),
+            b.lang.clone(),
+        ))
+    });
+}
+
 /// Fast heuristic: does `url` point to a video/audio web page handled by `yt-dlp`
 /// rather than a direct downloadable file?
 pub fn is_video_url(url: &str) -> bool {
